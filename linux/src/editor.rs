@@ -62,9 +62,16 @@ pub fn show(parent: &impl IsA<gtk::Widget>, profile: HostProfile, is_new: bool, 
         .build();
     let jetkvm_address = adw::EntryRow::builder().title("JetKVM address").text(jetkvm_now.clone().unwrap_or_default().as_str()).build();
     let jetkvm_password = adw::PasswordEntryRow::builder().title("JetKVM password (if it has one)").build();
+    let jetkvm_token = adw::PasswordEntryRow::builder().title("JetKVM v2 API token (optional)").build();
     if let Some(a) = &jetkvm_now {
         jetkvm_password.set_text(&crate::passwords::load(a));
+        jetkvm_token.set_text(&crate::passwords::load_jetkvm_token(a));
     }
+    let jetkvm_ssh_audio = adw::SwitchRow::builder()
+        .title("HDMI audio over SSH ALSA")
+        .subtitle("JetKVM v2 Developer Mode: capture 48 kHz HDMI I2S audio via SSH.")
+        .active(profile.local_audio.starts_with("card:jetkvm://"))
+        .build();
     let via_mrext = adw::SwitchRow::builder()
         .title("Keyboard and mouse through mrext Remote")
         .subtitle("Off: through the JetKVM's USB, a real USB keyboard and mouse to the MiSTer.")
@@ -73,17 +80,54 @@ pub fn show(parent: &impl IsA<gtk::Widget>, profile: HostProfile, is_new: bool, 
     let jetkvm = adw::PreferencesGroup::builder()
         .title("JetKVM")
         .description(
-            "The password is kept in your desktop keyring (needs secret-tool). A JetKVM Mini only takes 1080p at \
-             30 Hz (set it in MiSTer.ini) and has no sound. Opening the JetKVM's web page disconnects this computer.",
+            "Credentials are kept in your desktop keyring (needs secret-tool). JetKVM v2 supports 1080p60 \
+             (video_mode=8, vsync_adjust=0); JetKVM Mini takes 1080p30 only. Opening the web page disconnects this computer.",
         )
         .build();
     jetkvm.add(&use_jetkvm);
     jetkvm.add(&jetkvm_address);
     jetkvm.add(&jetkvm_password);
+    jetkvm.add(&jetkvm_token);
+    jetkvm.add(&jetkvm_ssh_audio);
     jetkvm.add(&via_mrext);
 
+    // A PiKVM directly, instead of a capture server stream.
+    let pikvm_now = crate::passwords::pikvm_of(&profile);
+    let use_pikvm = adw::SwitchRow::builder()
+        .title("Use a PiKVM directly")
+        .subtitle("No capture server: HTTPS/WSS 1080p60 H.264, USB HID, and HDMI audio.")
+        .active(pikvm_now.is_some())
+        .build();
+    let pikvm_address = adw::EntryRow::builder().title("PiKVM address").text(pikvm_now.clone().unwrap_or_default().as_str()).build();
+    let pikvm_user_init = pikvm_now.as_deref().map(crate::passwords::load_pikvm_user).unwrap_or_else(|| "admin".into());
+    let pikvm_user = adw::EntryRow::builder().title("PiKVM username").text(pikvm_user_init.as_str()).build();
+    let pikvm_password = adw::PasswordEntryRow::builder().title("PiKVM password").build();
+    if let Some(a) = &pikvm_now {
+        pikvm_password.set_text(&crate::passwords::load_pikvm_password(a));
+    }
+    let pikvm_ssh_audio = adw::SwitchRow::builder()
+        .title("Bit-exact SSH ALSA HDMI audio")
+        .subtitle("Off: Janus WebRTC Opus audio (zero-SSH, default). On: SSH hw:tc358743,0 LPCM.")
+        .active(profile.local_video.starts_with("pikvm-ssh://"))
+        .build();
+    let pikvm_via_mrext = adw::SwitchRow::builder()
+        .title("Keyboard and mouse through mrext Remote")
+        .subtitle("Off: through the PiKVM's USB HID.")
+        .active(profile.input == "mrext")
+        .build();
+    let pikvm = adw::PreferencesGroup::builder()
+        .title("PiKVM")
+        .description("Credentials are kept in your desktop keyring (needs secret-tool). Supports 1080p60 H.264, USB HID, and HDMI audio.")
+        .build();
+    pikvm.add(&use_pikvm);
+    pikvm.add(&pikvm_address);
+    pikvm.add(&pikvm_user);
+    pikvm.add(&pikvm_password);
+    pikvm.add(&pikvm_ssh_audio);
+    pikvm.add(&pikvm_via_mrext);
+
     // A capture card plugged into this computer, instead of a stream.
-    let card_now = (jetkvm_now.is_none() && profile.source_kind() == SourceKind::Local && !profile.local_video.is_empty())
+    let card_now = (jetkvm_now.is_none() && pikvm_now.is_none() && profile.source_kind() == SourceKind::Local && !profile.local_video.is_empty())
         .then(|| profile.local_video.clone());
     let use_card = adw::SwitchRow::builder()
         .title("Use a capture card on this computer")
@@ -183,8 +227,11 @@ pub fn show(parent: &impl IsA<gtk::Widget>, profile: HostProfile, is_new: bool, 
             card_row.set_subtitle("Looking for capture cards…");
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                // JetKVMs have their own section.
-                let found: Vec<CaptureCard> = kvms_core::discover::capture_cards().into_iter().filter(|c| !c.id.starts_with("jetkvm://")).collect();
+                // JetKVMs and PiKVMs have their own sections.
+                let found: Vec<CaptureCard> = kvms_core::discover::capture_cards()
+                    .into_iter()
+                    .filter(|c| !c.id.starts_with("jetkvm://") && !c.id.starts_with("pikvm://") && !c.id.starts_with("pikvm-ssh://"))
+                    .collect();
                 let _ = tx.send((found, kvms_core::discover::audio_inputs()));
             });
             let (cards, card_row, card_names, audio_row, audio_names, audio_ids, find_cards, filling, fill_formats, select_audio, saved_video, saved_audio) = (
@@ -246,17 +293,33 @@ pub fn show(parent: &impl IsA<gtk::Widget>, profile: HostProfile, is_new: bool, 
         find_cards.connect_clicked(move |_| search_cards());
     }
 
-    // One source at a time: a stream, a JetKVM, or a card here.
+    // One source at a time: a stream, a JetKVM, a PiKVM, or a card here.
     let show: Rc<dyn Fn()> = {
-        let (video, use_jetkvm, use_card) = (video.clone(), use_jetkvm.clone(), use_card.clone());
-        let jet_rows = [jetkvm_address.clone().upcast::<gtk::Widget>(), jetkvm_password.clone().upcast(), via_mrext.clone().upcast()];
+        let (video, use_jetkvm, use_pikvm, use_card) = (video.clone(), use_jetkvm.clone(), use_pikvm.clone(), use_card.clone());
+        let jet_rows = [
+            jetkvm_address.clone().upcast::<gtk::Widget>(),
+            jetkvm_password.clone().upcast(),
+            jetkvm_token.clone().upcast(),
+            jetkvm_ssh_audio.clone().upcast(),
+            via_mrext.clone().upcast(),
+        ];
+        let pi_rows = [
+            pikvm_address.clone().upcast::<gtk::Widget>(),
+            pikvm_user.clone().upcast(),
+            pikvm_password.clone().upcast(),
+            pikvm_ssh_audio.clone().upcast(),
+            pikvm_via_mrext.clone().upcast(),
+        ];
         let card_rows = [card_row.clone().upcast::<gtk::Widget>(), audio_row.clone().upcast()];
         let (format_row, fill_formats) = (format_row.clone(), fill_formats.clone());
         Rc::new(move || {
-            let (jet, card) = (use_jetkvm.is_active(), use_card.is_active());
-            video.set_visible(!jet && !card);
+            let (jet, pi, card) = (use_jetkvm.is_active(), use_pikvm.is_active(), use_card.is_active());
+            video.set_visible(!jet && !pi && !card);
             for r in &jet_rows {
                 r.set_visible(jet);
+            }
+            for r in &pi_rows {
+                r.set_visible(pi);
             }
             for r in &card_rows {
                 r.set_visible(card);
@@ -270,19 +333,32 @@ pub fn show(parent: &impl IsA<gtk::Widget>, profile: HostProfile, is_new: bool, 
     };
     show();
     {
-        let (show, use_card) = (show.clone(), use_card.clone());
+        let (show, use_pikvm, use_card) = (show.clone(), use_pikvm.clone(), use_card.clone());
         use_jetkvm.connect_active_notify(move |s| {
             if s.is_active() {
+                use_pikvm.set_active(false);
                 use_card.set_active(false);
             }
             show();
         });
     }
     {
-        let (show, use_jetkvm, searched, search_cards) = (show.clone(), use_jetkvm.clone(), Cell::new(false), search_cards.clone());
+        let (show, use_jetkvm, use_card) = (show.clone(), use_jetkvm.clone(), use_card.clone());
+        use_pikvm.connect_active_notify(move |s| {
+            if s.is_active() {
+                use_jetkvm.set_active(false);
+                use_card.set_active(false);
+            }
+            show();
+        });
+    }
+    {
+        let (show, use_jetkvm, use_pikvm, searched, search_cards) =
+            (show.clone(), use_jetkvm.clone(), use_pikvm.clone(), Cell::new(false), search_cards.clone());
         use_card.connect_active_notify(move |s| {
             if s.is_active() {
                 use_jetkvm.set_active(false);
+                use_pikvm.set_active(false);
                 if !searched.replace(true) {
                     search_cards();
                 }
@@ -329,6 +405,7 @@ pub fn show(parent: &impl IsA<gtk::Widget>, profile: HostProfile, is_new: bool, 
     page.add(&general);
     page.add(&video);
     page.add(&jetkvm);
+    page.add(&pikvm);
     page.add(&local);
     page.add(&mister);
     page.add(&mouse);
@@ -481,15 +558,40 @@ pub fn show(parent: &impl IsA<gtk::Widget>, profile: HostProfile, is_new: bool, 
             let mut p = profile.clone();
             p.name = name.text().trim().to_string();
             let address = crate::passwords::key(&jetkvm_address.text());
+            let pi_address = crate::passwords::pikvm_key(&pikvm_address.text());
             if use_jetkvm.is_active() && !address.is_empty() {
                 p.source = "local".into();
                 p.local_video = format!("jetkvm://{address}");
+                p.local_audio = if jetkvm_ssh_audio.is_active() { format!("card:jetkvm://{address}") } else { String::new() };
                 p.input = if via_mrext.is_active() { "mrext".into() } else { "auto".into() };
                 if let Err(e) = crate::passwords::save(&address, &jetkvm_password.text()) {
                     kvms_core::log(&format!("JetKVM password not kept: {e}"));
                 }
+                if let Err(e) = crate::passwords::save_jetkvm_token(&address, &jetkvm_token.text()) {
+                    kvms_core::log(&format!("JetKVM token not kept: {e}"));
+                }
+                kvms_core::controller::set_jetkvm_ssh_audio(address, jetkvm_ssh_audio.is_active());
                 if p.name.is_empty() {
                     p.name = "MiSTer (JetKVM)".into();
+                }
+            } else if use_pikvm.is_active() && !pi_address.is_empty() {
+                p.source = "local".into();
+                p.local_video = if pikvm_ssh_audio.is_active() {
+                    format!("pikvm-ssh://{pi_address}")
+                } else {
+                    format!("pikvm://{pi_address}")
+                };
+                p.local_audio = format!("card:{}", p.local_video);
+                p.input = if pikvm_via_mrext.is_active() { "mrext".into() } else { "auto".into() };
+                if let Err(e) = crate::passwords::save_pikvm(&pi_address, &pikvm_user.text(), &pikvm_password.text()) {
+                    kvms_core::log(&format!("PiKVM credentials not kept: {e}"));
+                }
+                kvms_core::controller::set_pikvm_audio_mode(
+                    pi_address,
+                    if pikvm_ssh_audio.is_active() { "ssh".into() } else { "janus".into() },
+                );
+                if p.name.is_empty() {
+                    p.name = "MiSTer (PiKVM)".into();
                 }
             } else if let Some(card) = use_card.is_active().then(|| cards.borrow().get(card_row.selected() as usize).cloned()).flatten() {
                 p.source = "local".into();
@@ -501,7 +603,10 @@ pub fn show(parent: &impl IsA<gtk::Widget>, profile: HostProfile, is_new: bool, 
                 }
             } else {
                 p.source = "capture".into();
-                if p.local_video.starts_with("jetkvm://") {
+                if p.local_video.starts_with("jetkvm://")
+                    || p.local_video.starts_with("pikvm://")
+                    || p.local_video.starts_with("pikvm-ssh://")
+                {
                     p.local_video.clear();
                 }
             }

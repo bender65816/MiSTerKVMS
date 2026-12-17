@@ -4,15 +4,22 @@
 //! use it like a card. Its password, if it has one, is set beforehand with
 //! `set_password` (by the server and the apps, from their settings).
 //!
-//! A JetKVM has one session: opening this one takes over from its web page
-//! or any other viewer.
+//! JetKVM v2 additionally reports true capture FPS (up to 1080p60), supports
+//! the non-disruptive HTTP Bearer-token API (`set_token` / `HttpClient`), and
+//! optional HDMI I2S audio over SSH ALSA (`set_ssh_audio`).
 
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::Duration;
 
-pub use kvms_jetkvm::{address_key, is_in_use, no_picture_help, scan, set_password, shared, take_back, Connection, Found, State, IN_USE, POINTER_MAX};
+pub use kvms_jetkvm::{
+    address_key, is_in_use, is_v2_sku, no_picture_help, scan, set_password, set_ssh_audio,
+    set_token, shared, ssh_audio, take_back, token, Connection, Found, HttpClient, State,
+    UsbDevices, VideoState, IN_USE, POINTER_MAX,
+};
 
-use crate::{clock, CaptureError, PixelFormat, VideoFormat, VideoFrame};
+use crate::{clock, AudioCapture, AudioChunk, CaptureError, PixelFormat, VideoFormat, VideoFrame};
 
 pub const PREFIX: &str = "jetkvm://";
 
@@ -39,8 +46,53 @@ fn to_frame(f: kvms_jetkvm::Frame) -> VideoFrame {
     }
 }
 
+/// Start standalone JetKVM v2 SSH ALSA HDMI audio capture (48 kHz 16-bit stereo).
+pub fn open_audio(address: &str) -> Result<AudioCapture, CaptureError> {
+    let key = address_key(address);
+    if key.is_empty() {
+        return Err(CaptureError::NotFound("jetkvm:// needs an address".into()));
+    }
+    let (pcm_rx, inner_stop) =
+        kvms_jetkvm::start_ssh_audio(&key).map_err(|e| CaptureError::Other(format!("JetKVM {key} audio: {e}")))?;
+
+    let (tx, rx) = mpsc::sync_channel::<Result<AudioChunk, CaptureError>>(256);
+    let stop = inner_stop.clone();
+    thread::Builder::new()
+        .name(format!("jetkvm-audio-bridge-{key}"))
+        .spawn(move || {
+            for msg in pcm_rx {
+                if inner_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let out = match msg {
+                    Ok(pcm) => {
+                        let frames = pcm.samples.len() as i64 / pcm.channels.max(1) as i64;
+                        let timestamp = clock::now_100ns() - frames * 10_000_000 / pcm.rate.max(1) as i64;
+                        Ok(AudioChunk {
+                            channels: pcm.channels,
+                            rate: pcm.rate,
+                            samples: pcm.samples,
+                            timestamp,
+                        })
+                    }
+                    Err(e) => Err(CaptureError::Lost(e)),
+                };
+                match tx.try_send(out) {
+                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        inner_stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|e| CaptureError::Other(format!("spawn jetkvm audio bridge: {e}")))?;
+
+    Ok(AudioCapture::from_channel(rx, stop, 2, 48000))
+}
+
 impl Reader {
-    pub(crate) fn open(id: &str) -> Result<(Self, VideoFormat), CaptureError> {
+    pub(crate) fn open(id: &str, with_audio: bool) -> Result<(Self, VideoFormat, Option<AudioCapture>), CaptureError> {
         let address = id.strip_prefix(PREFIX).unwrap_or(id).trim_end_matches('/');
         if address.is_empty() {
             return Err(CaptureError::NotFound("jetkvm:// needs an address".into()));
@@ -53,8 +105,16 @@ impl Reader {
         let first = conn.wait_frame(0, FIRST_PICTURE).map_err(CaptureError::Other)?;
         let number = first.number;
         let first = to_frame(first);
-        let format = VideoFormat { pixel: PixelFormat::Bgra, width: first.width, height: first.height, fps: 30.0 };
-        Ok((Self { conn, address: address.to_string(), last: number, first: Some(first) }, format))
+        let fps = conn.video_fps() as f64;
+        let format = VideoFormat { pixel: PixelFormat::Bgra, width: first.width, height: first.height, fps };
+
+        let audio = if with_audio {
+            open_audio(address).ok()
+        } else {
+            None
+        };
+
+        Ok((Self { conn, address: address.to_string(), last: number, first: Some(first) }, format, audio))
     }
 
     pub(crate) fn next_frame(&mut self, timeout: Duration) -> Result<Option<VideoFrame>, CaptureError> {

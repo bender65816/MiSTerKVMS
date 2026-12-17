@@ -44,6 +44,12 @@ impl Drop for Session {
 /// "Digital Audio Interface (UGREEN 25773)"; a card with an audio pin →
 /// "<card> (card audio)").
 fn matching_audio(video: &str) -> String {
+    if kvms_capture::pikvm::is_pikvm_id(video) {
+        return format!("card:{video}");
+    }
+    if video.starts_with(kvms_capture::jetkvm::PREFIX) && kvms_capture::jetkvm::ssh_audio(video) {
+        return format!("card:{video}");
+    }
     let name = kvms_capture::devices()
         .ok()
         .and_then(|d| d.into_iter().find(|d| d.id == video || d.name.eq_ignore_ascii_case(video)).map(|d| d.name))

@@ -36,6 +36,11 @@ pub struct Machine {
     pub type_hold_ms: Option<u64>,
     pub input: Option<String>,
     pub jetkvm_password: Option<String>,
+    pub jetkvm_token: Option<String>,
+    pub jetkvm_ssh_audio: Option<bool>,
+    pub pikvm_user: Option<String>,
+    pub pikvm_password: Option<String>,
+    pub pikvm_audio: Option<String>,
 }
 
 #[derive(serde::Deserialize, Default, Clone)]
@@ -55,10 +60,20 @@ pub struct Settings {
     /// Typing speed for `type` (ms between keys / how long each is held).
     pub type_delay_ms: Option<u64>,
     pub type_hold_ms: Option<u64>,
-    /// "auto" (default: a JetKVM's USB when `local` is one), "mrext" or "jetkvm".
+    /// "auto" (default: KVM's USB when `local` is JetKVM/PiKVM), "mrext", "jetkvm", or "pikvm".
     pub input: Option<String>,
     /// The JetKVM's password, if it has one.
     pub jetkvm_password: Option<String>,
+    /// Optional JetKVM v2 HTTP API Bearer token (overrides WebRTC for one-shot HID/peek).
+    pub jetkvm_token: Option<String>,
+    /// Enable optional JetKVM v2 SSH ALSA HDMI audio.
+    pub jetkvm_ssh_audio: Option<bool>,
+    /// PiKVM HTTP Basic username (default: "admin").
+    pub pikvm_user: Option<String>,
+    /// PiKVM HTTP Basic password.
+    pub pikvm_password: Option<String>,
+    /// PiKVM HDMI audio mode: "janus" (default, WebRTC Opus) or "ssh" (ALSA LPCM).
+    pub pikvm_audio: Option<String>,
     /// Named MiSTers, chosen with `--host`.
     pub machines: BTreeMap<String, Machine>,
     /// Machine used when `--host` isn't given.
@@ -103,6 +118,11 @@ impl Settings {
         self.type_hold_ms = m.type_hold_ms.or(self.type_hold_ms);
         self.input = m.input.or(self.input.take());
         self.jetkvm_password = m.jetkvm_password.or(self.jetkvm_password.take());
+        self.jetkvm_token = m.jetkvm_token.or(self.jetkvm_token.take());
+        self.jetkvm_ssh_audio = m.jetkvm_ssh_audio.or(self.jetkvm_ssh_audio);
+        self.pikvm_user = m.pikvm_user.or(self.pikvm_user.take());
+        self.pikvm_password = m.pikvm_password.or(self.pikvm_password.take());
+        self.pikvm_audio = m.pikvm_audio.or(self.pikvm_audio.take());
         self.machine = Some(name);
         Ok(())
     }
@@ -125,13 +145,44 @@ impl Settings {
 
     /// The JetKVM whose USB gets keyboard and mouse, if any.
     pub fn jetkvm_input(&self) -> Option<String> {
-        (self.input.as_deref() != Some("mrext")).then(|| self.jetkvm()).flatten()
+        (!matches!(self.input.as_deref(), Some("mrext" | "pikvm"))).then(|| self.jetkvm()).flatten()
     }
 
-    /// Hand the JetKVM's password to the core before anything opens it.
-    pub fn apply_jetkvm_password(&self) {
-        if let (Some(address), Some(password)) = (self.jetkvm(), self.jetkvm_password.as_deref()) {
-            kvms_core::controller::set_jetkvm_password(address, password.to_string());
+    /// The PiKVM `local` names, if any (`pikvm://<address>` or `pikvm-ssh://<address>`).
+    pub fn pikvm(&self) -> Option<String> {
+        self.local
+            .strip_prefix("pikvm-ssh://")
+            .or_else(|| self.local.strip_prefix("pikvm://"))
+            .map(|a| a.trim_end_matches('/').to_string())
+            .filter(|a| !a.is_empty())
+    }
+
+    /// The PiKVM whose USB gets keyboard and mouse, if any.
+    pub fn pikvm_input(&self) -> Option<String> {
+        (!matches!(self.input.as_deref(), Some("mrext" | "jetkvm"))).then(|| self.pikvm()).flatten()
+    }
+
+    /// Hand JetKVM and PiKVM credentials/settings to the core before anything opens them.
+    pub fn apply_kvm_credentials(&self) {
+        if let Some(address) = self.jetkvm() {
+            if let Some(password) = self.jetkvm_password.as_deref() {
+                kvms_core::controller::set_jetkvm_password(address.clone(), password.to_string());
+            }
+            if let Some(token) = self.jetkvm_token.as_deref() {
+                kvms_core::controller::set_jetkvm_token(address.clone(), token.to_string());
+            }
+            if let Some(enabled) = self.jetkvm_ssh_audio {
+                kvms_core::controller::set_jetkvm_ssh_audio(address, enabled);
+            }
+        }
+        if let Some(address) = self.pikvm() {
+            if let Some(password) = self.pikvm_password.as_deref() {
+                let user = self.pikvm_user.as_deref().unwrap_or("admin");
+                kvms_core::controller::set_pikvm_credentials(address.clone(), user.to_string(), password.to_string());
+            }
+            if let Some(mode) = self.pikvm_audio.as_deref() {
+                kvms_core::controller::set_pikvm_audio_mode(address, mode.to_string());
+            }
         }
     }
 }

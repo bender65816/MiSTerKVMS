@@ -237,19 +237,39 @@ fn handle(server: Arc<Server>, mut request: Request) {
     let _ = request.respond(response);
 }
 
-/// The page never gets JetKVM passwords back, so a stream saved without one
-/// keeps the one it had (same name, same JetKVM) unless it asks to clear it.
+/// The page never gets JetKVM/PiKVM passwords or tokens back, so a stream
+/// saved without one keeps the one it had (same name, same device) unless it
+/// explicitly asks to clear it.
 fn keep_passwords(mut streams: Streams, server: &Server) -> Streams {
     let old = config::load_streams(server.dir());
     for s in &mut streams.streams {
+        let prev = old.streams.iter().find(|o| o.name == s.name && o.video == s.video);
         if s.clear_jetkvm_password {
             s.jetkvm_password.clear();
         } else if s.jetkvm_password.is_empty() {
-            if let Some(o) = old.streams.iter().find(|o| o.name == s.name && o.video == s.video) {
+            if let Some(o) = prev {
                 s.jetkvm_password = o.jetkvm_password.clone();
             }
         }
         s.clear_jetkvm_password = false;
+
+        if s.clear_jetkvm_token {
+            s.jetkvm_token.clear();
+        } else if s.jetkvm_token.is_empty() {
+            if let Some(o) = prev {
+                s.jetkvm_token = o.jetkvm_token.clone();
+            }
+        }
+        s.clear_jetkvm_token = false;
+
+        if s.clear_pikvm_password {
+            s.pikvm_password.clear();
+        } else if s.pikvm_password.is_empty() {
+            if let Some(o) = prev {
+                s.pikvm_password = o.pikvm_password.clone();
+            }
+        }
+        s.clear_pikvm_password = false;
     }
     streams
 }
@@ -264,12 +284,23 @@ fn state(server: &Server) -> serde_json::Value {
         .filter(|c| !c.name.trim().is_empty())
         .map(|c| {
             let address = format!("mkvm://{}/{}", hostname_for_address(), encode_path(&c.name));
-            // The page learns only whether a JetKVM password is set.
+            // The page learns only whether credentials/tokens are set.
             let password_set = !c.jetkvm_password.is_empty();
+            let token_set = !c.jetkvm_token.is_empty();
+            let pikvm_password_set = !c.pikvm_password.is_empty();
             let mut config = running.iter().find(|s| s.config.name == c.name).map_or(c.clone(), |s| s.config.clone());
             config.jetkvm_password = String::new();
+            config.jetkvm_token = String::new();
+            config.pikvm_password = String::new();
             let status = running.iter().find(|s| s.config.name == c.name).map(|s| s.status());
-            json!({ "config": config, "status": status, "address": address, "jetkvmPasswordSet": password_set })
+            json!({
+                "config": config,
+                "status": status,
+                "address": address,
+                "jetkvmPasswordSet": password_set,
+                "jetkvmTokenSet": token_set,
+                "pikvmPasswordSet": pikvm_password_set,
+            })
         })
         .collect();
     json!({
@@ -302,18 +333,30 @@ fn devices(server: &Server) -> serde_json::Value {
             })
         })
         .collect();
-    // JetKVMs on this PC's networks (a second's scan), and those streams
-    // already use, which may be on another network.
+    // JetKVMs and PiKVMs on this PC's networks (a second's scan), and those
+    // streams already use, which may be on another network.
     let mut video = video;
+    let saved_streams = config::load_streams(server.dir()).streams;
     let mut jetkvms: Vec<(String, String)> =
         kvms_core::discover::find_jetkvms().into_iter().map(|j| (j.id, j.name)).collect();
-    for s in config::load_streams(server.dir()).streams {
+    for s in &saved_streams {
         if s.jetkvm().is_some() && !jetkvms.iter().any(|(id, _)| *id == s.video) {
             jetkvms.push((s.video.clone(), if s.video_name.is_empty() { s.video.clone() } else { s.video_name.clone() }));
         }
     }
     for (id, name) in jetkvms {
         video.push(json!({ "id": id, "name": name, "formats": [], "best": null, "audio": null }));
+    }
+
+    let mut pikvms: Vec<(String, String)> =
+        kvms_core::discover::find_pikvms().into_iter().map(|p| (p.id, p.name)).collect();
+    for s in &saved_streams {
+        if s.pikvm().is_some() && !pikvms.iter().any(|(id, _)| *id == s.video) {
+            pikvms.push((s.video.clone(), if s.video_name.is_empty() { s.video.clone() } else { s.video_name.clone() }));
+        }
+    }
+    for (id, name) in pikvms {
+        video.push(json!({ "id": id, "name": name, "formats": [], "best": null, "audio": format!("card:{id}") }));
     }
     json!({ "video": video, "audio": audio })
 }

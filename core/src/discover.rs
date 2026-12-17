@@ -207,6 +207,12 @@ pub fn capture_cards() -> Vec<CaptureCard> {
         })
         .collect();
     cards.extend(find_jetkvms().into_iter().map(|j| CaptureCard { id: j.id, name: j.name, audio: String::new(), formats: Vec::new() }));
+    cards.extend(find_pikvms().into_iter().map(|p| CaptureCard {
+        audio: format!("card:pikvm://{}", p.address),
+        id: p.id,
+        name: p.name,
+        formats: Vec::new(),
+    }));
     cards
 }
 
@@ -244,9 +250,42 @@ pub fn find_jetkvms() -> Vec<FoundJetKvm> {
     kvms_capture::jetkvm::scan(scan_addresses(), std::time::Duration::from_millis(400))
         .into_iter()
         .map(|f| {
-            let model = if f.sku.contains("mini") { "JetKVM Mini" } else { "JetKVM" };
+            let model = if f.sku.to_ascii_lowercase().contains("mini") {
+                "JetKVM Mini"
+            } else if kvms_capture::jetkvm::is_v2_sku(&f.sku) {
+                "JetKVM v2"
+            } else {
+                "JetKVM"
+            };
             let note = if f.is_setup { "" } else { ", not set up" };
             FoundJetKvm { id: format!("jetkvm://{}", f.address), address: f.address.to_string(), name: format!("{model} ({}{note})", f.address), is_setup: f.is_setup }
+        })
+        .collect()
+}
+
+/// A PiKVM on the network.
+#[derive(Debug, Clone, PartialEq, Serialize, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundPiKvm {
+    /// `pikvm://<address>`, the device id to use as a host's local video.
+    pub id: String,
+    pub address: String,
+    /// e.g. "PiKVM (192.168.1.27)".
+    pub name: String,
+    /// True if `/api/info` requires login credentials (the PiKVM default).
+    pub auth_required: bool,
+}
+
+/// PiKVMs on this computer's networks (each /24 it's on), about a second.
+#[uniffi::export]
+pub fn find_pikvms() -> Vec<FoundPiKvm> {
+    kvms_capture::pikvm::scan(scan_addresses(), std::time::Duration::from_millis(450))
+        .into_iter()
+        .map(|f| FoundPiKvm {
+            id: format!("pikvm://{}", f.address),
+            address: f.address.to_string(),
+            name: format!("{} ({})", f.model, f.address),
+            auth_required: f.auth_required,
         })
         .collect()
 }

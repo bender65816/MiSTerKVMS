@@ -108,13 +108,14 @@ const TOOLS: &[Tool] = &[
             p("out", Pos, Path, false, "Also keep the PNG here (default: only returned)."),
             p("native", Switch, Bool, false, ""),
             p("full", Switch, Bool, false, ""),
+            p("peek", Switch, Bool, false, "Passive snapshot without disrupting an active viewer (PiKVM or JetKVM v2 with API token)."),
         ],
     },
     Tool {
         name: "record",
         command: "record",
         description: "Record for a duration to a file: .mp4 (video + audio, the apps' recorder), .mov/.mkv (through ffmpeg), \
-                      .wav (audio only). Needs ffmpeg. Returns JSON (path, frames, fps, size).",
+                      .wav (audio only). Needs ffmpeg. Returns JSON (path, frames, fps, size, and audio DSP stats when audio is present).",
         read_only: false,
         params: &[
             p("duration", Pos, Dur, true, "How long, e.g. 10s, 500ms, 2m."),
@@ -222,6 +223,29 @@ const TOOLS: &[Tool] = &[
         command: "jetkvms",
         description: "List the JetKVMs on this computer's networks (id jetkvm://<address>, address, model name, whether \
                       set up). Takes about a second.",
+        read_only: true,
+        params: &[],
+    },
+    Tool {
+        name: "pikvm",
+        command: "pikvm",
+        description: "Connect to a PiKVM directly (no capture server) and report streamer, HID, and decoded H.264 video stats \
+                      as JSON; optionally send USB keyboard/mouse input. Credentials from PIKVM_USER and PIKVM_PASSWORD.",
+        read_only: false,
+        params: &[
+            p("address", Pos, Str, true, "The PiKVM's address, e.g. 192.168.1.27."),
+            p("duration", Opt, Dur, false, "How long to watch (default 3s)."),
+            p("save", Opt, Path, false, "Save the last picture here as PNG."),
+            p("key", Opt, Str, false, "Key or combo to tap through the PiKVM, e.g. F12 or ctrl+alt+del."),
+            p("move_by", Opt, Str, false, "Move the PiKVM's USB mouse by DX,DY (relative counts), e.g. 200,-100."),
+            p("pos", Opt, Str, false, "Put its absolute pointer at X,Y in per-mille of the screen (0-1000)."),
+            p("click", Opt, Enum(&["left", "right", "middle"]), false, "Then click this mouse button."),
+        ],
+    },
+    Tool {
+        name: "pikvms",
+        command: "pikvms",
+        description: "List PiKVMs on this computer's networks (id pikvm://<address>, address, model, auth_required). Takes about a second.",
         read_only: true,
         params: &[],
     },
@@ -371,7 +395,7 @@ fn run_tool(tool: &Tool, args: &Map<String, Value>, defaults: &Global) -> Result
     let cli = Cli::try_parse_from(argv(tool, &args)?).map_err(|e| e.render().to_string().trim().to_string())?;
     let global = cli.global.or(defaults);
     let result = crate::settings(global).and_then(|s| {
-        s.apply_jetkvm_password();
+        s.apply_kvm_credentials();
         crate::exec(cli.cmd, &s)
     });
     let mut content = Vec::new();

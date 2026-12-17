@@ -455,6 +455,10 @@ impl Controller {
                 session.set_settings(profile.input_settings());
                 s.session = Some(session);
                 s.capture_on_connect = true;
+            } else if let Some(session) = pikvm_session(&profile, observer.clone()) {
+                session.set_settings(profile.input_settings());
+                s.session = Some(session);
+                s.capture_on_connect = true;
             } else if profile.mister_host.is_empty() {
                 s.connection = ConnectionState::Disconnected { reason: "no MiSTer address set".into() };
             } else {
@@ -2239,10 +2243,40 @@ fn jetkvm_session(profile: &HostProfile, observer: Arc<dyn SessionObserver>) -> 
     Some(MisterSession::with_jetkvm(address, profile.mister_host.clone(), profile.mister_port, observer))
 }
 
+/// Keyboard and mouse through the host's PiKVM, if its input goes there.
+fn pikvm_session(profile: &HostProfile, observer: Arc<dyn SessionObserver>) -> Option<Arc<MisterSession>> {
+    let address = profile.pikvm_input()?;
+    Some(MisterSession::with_pikvm(address, profile.mister_host.clone(), profile.mister_port, observer))
+}
+
 /// The password of the JetKVM at `address` (empty: it has none). The shell
 /// keeps it (Keychain, Credential Manager) and hands it over at start-up
 /// and whenever it changes; the core keeps it in memory only.
 #[uniffi::export]
 pub fn set_jetkvm_password(address: String, password: String) {
     kvms_capture::jetkvm::set_password(&address, &password);
+}
+
+/// Optional HTTP API Bearer token for a JetKVM v2 at `address`.
+#[uniffi::export]
+pub fn set_jetkvm_token(address: String, token: String) {
+    kvms_capture::jetkvm::set_token(&address, &token);
+}
+
+/// Enable or disable optional SSH ALSA HDMI audio for a JetKVM v2 at `address`.
+#[uniffi::export]
+pub fn set_jetkvm_ssh_audio(address: String, enabled: bool) {
+    kvms_capture::jetkvm::set_ssh_audio(&address, enabled);
+}
+
+/// Credentials for the PiKVM at `address` (empty password clears the stored entry).
+#[uniffi::export]
+pub fn set_pikvm_credentials(address: String, user: String, password: String) {
+    kvms_capture::pikvm::set_credentials(&address, &user, &password);
+}
+
+/// HDMI audio transport for the PiKVM at `address` ("janus" default, or "ssh").
+#[uniffi::export]
+pub fn set_pikvm_audio_mode(address: String, mode: String) {
+    kvms_capture::pikvm::set_audio_mode(&address, kvms_capture::pikvm::AudioMode::parse(&mode));
 }

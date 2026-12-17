@@ -4,7 +4,7 @@ A JetKVM can be a MiSTer's video and keyboard/mouse: its HDMI input takes the Mi
 
 A JetKVM is a capture device with the id `jetkvm://<address>` (`capture/src/jetkvm.rs`), and its keyboard and mouse are a session input (`MisterSession::with_jetkvm`), so both ways to use one share the same code. A JetKVM allows one session, so its video and its keyboard and mouse share one connection (`kvms_jetkvm::shared`).
 
-- **Through the capture server:** in the setup page's card list (JetKVMs on the PC's networks are found in about a second; "Add JetKVM" takes one by address), or `misterkvms-capture add <name> --video jetkvm://<address> --audio none --mister <mister>`. The server serves it as a normal stream (1080p30 from a Mini, about 30 fps to viewers). Every app works unchanged, including the phones, and several people can watch.
+- **Through the capture server:** in the setup page's card list (JetKVMs on the PC's networks are found in about a second; "Add JetKVM" takes one by address), or `misterkvms-capture add <name> --video jetkvm://<address> --audio none --mister <mister>`. The server serves it as a normal stream (up to 1080p60 on JetKVM v2, 1080p30 on JetKVM Mini). Every app works unchanged, including the phones, and several people can watch.
 - **Direct, from the apps** (one viewer at a time, on the same network as the JetKVM):
   - Mac and Windows: "A capture card on this Mac/PC, or a JetKVM", then the JetKVM in the card list (or "JetKVM not listed?" with its address).
   - iPhone and Android: "Add a MiSTer" → "JetKVM, directly" lists the JetKVMs found on the network (or type its address); the MiSTer's address is optional. A JetKVM host's settings have its password and the keyboard/mouse choice.
@@ -28,7 +28,17 @@ The JetKVM's own login is plain HTTP on the LAN; that's the device (its web page
 
 **Building:** the decoder (openh264) is C++, so the apps link the C++ runtime: `libc++` on Mac and iPhone (in `apple/Package.swift` and the Xcode projects), and on Android `scripts/build-android.sh` passes `--link-libcxx-shared` so `libc++_shared.so` ships next to `libkvms_core.so`. str0m's DTLS also builds aws-lc (C) on every platform.
 
-**Sound:** the JetKVM Mini has none from HDMI. Its "Enable Audio" setting is a USB sound card for the computer it's plugged into, and a MiSTer doesn't play sound to USB. Take the MiSTer's analog out to a line-in on the capture PC or this computer and choose that as the host's or stream's audio. (The full-size JetKVM streams HDMI audio since firmware 0.5.9; that isn't wired up here, untested.)
+**Sound:**
+- **JetKVM Mini:** has no HDMI audio capture. Take the MiSTer's analog out to a line-in on the capture PC or this computer and choose that as the host's or stream's audio.
+- **JetKVM v2 (optional SSH ALSA):** JetKVM v2 includes HDMI I2S capture (`/dev/snd/pcmC0D0c`, 48 kHz 16-bit stereo `S16_LE`) when Developer Mode SSH is enabled (requires JetKVM v2 kernel I2S capture support). Enable **HDMI audio over SSH ALSA** in the capture server / Linux editor, set `jetkvm_ssh_audio: true` in `local.settings.json`, or set `JETKVM_SSH_AUDIO=1` (with `audio: "card:jetkvm://<address>"`). It streams via `/userdata/bin/jetkvm-alsa-cap` if present on the device, falling back to `arecord -q -D hw:0,0 -f S16_LE -r 48000 -c 2 -t raw -`.
+
+## JetKVM v2 HTTP API Token (Non-Disruptive CLI & `--peek`)
+
+JetKVM v2 exposes an authenticated HTTP API (`POST /api/rpc` and `GET /api/screenshot`, `Authorization: Bearer <token>`). Configure the token via `jetkvm_token` in `local.settings.json`, `JETKVM_TOKEN`, the capture server setup page, or the Linux host editor:
+
+- **Passive screenshots (`--peek`):** `misterkvms-cli screenshot out.png --peek` calls `GET /api/screenshot` without opening a WebRTC session — it never kicks an active browser or `misterkvms-capture` viewer (`other-session-connected` / `4001`).
+- **Non-disruptive HID & status:** `misterkvms-cli key`, `type`, `mouse`, and `status` use `/api/rpc` (`keyboardReport`, `relMouseReport`, `getVideoState`, `getUsbDevices`, `getStreamQualityFactor`, `getVideoSleepMode`) automatically when a token is configured, with automatic retry on JetKVM's `-32005` 5-second web-UI cooldown.
+- **True 1080p60 FPS & fast first frame:** `kvms-jetkvm` queries `getVideoState` over the `rpc` DataChannel on connect to report real capture FPS (60 fps on v2, 30 fps on Mini) and nudges an immediate PLI keyframe.
 
 ## Setting up
 
@@ -49,6 +59,20 @@ The JetKVM's own login is plain HTTP on the LAN; that's the device (its web page
   ```
 
   Put it under `[MiSTer]` **and** in every core section that sets its own `video_mode` (or `video_mode_ntsc` / `video_mode_pal`), or those cores still send 60 Hz and show nothing. `vsync_adjust=1` or `2` changes the refresh rate to match the core, which the Mini can't follow, so turn it off in those sections too. Motion is less smooth at 30 Hz (every other frame of a 60 Hz core).
+- **JetKVM v2:** supports **1080p at 60 Hz** with standard CEA timing:
+
+  ```ini
+  [MiSTer]
+  video_mode=8
+  vsync_adjust=0
+  hdr=0
+  vrr_mode=0
+  dvi_mode=0
+  hdmi_audio_96k=0
+  hdmi_limited=0
+  ```
+
+  For MiSTer computer cores (ao486, Minimig, MacPlus, etc.), configure JetKVM USB emulation for relative mouse (`relative_mouse=true`, `absolute_mouse=false`) so cores receive clean relative deltas.
 - **Other JetKVMs:** try `video_mode=0` (720p60) to see whether the mode is the problem.
 - Still nothing: try the HDMI cable that works with another device (the DE10-Nano's HDMI is weak with long cables), and restart the MiSTer while the JetKVM is already on.
 

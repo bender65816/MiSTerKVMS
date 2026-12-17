@@ -275,6 +275,35 @@ impl MisterSession {
         })
     }
 
+    /// Keyboard and mouse through a PiKVM's USB HID (a real USB keyboard and
+    /// mouse to the MiSTer) instead of mrext. With a MiSTer address, mrext is
+    /// still used for its status (the running core) and non-HID commands.
+    /// Shares the PiKVM connection with its video capture.
+    pub fn with_pikvm(
+        address: String,
+        mister_host: String,
+        mister_port: u16,
+        observer: Arc<dyn SessionObserver>,
+    ) -> Arc<Self> {
+        let (tx, rx) = mpsc::channel();
+        let counters = Arc::new(Counters::default());
+        let status = (!mister_host.trim().is_empty())
+            .then(|| MisterSession::new(mister_host.trim().to_string(), mister_port, Arc::new(StatusOnly(observer.clone()))));
+        let worker = pikvm_input::Worker::new(address.clone(), observer, rx, counters.clone(), status);
+        thread::Builder::new()
+            .name(format!("pikvm-input-{address}"))
+            .spawn(move || worker.run())
+            .expect("spawn session worker");
+        Arc::new(Self {
+            tx,
+            input: Mutex::new(InputState::default()),
+            counters,
+            rate: Mutex::new((Instant::now(), 0, 0.0)),
+            cursor_sink: Mutex::new(None),
+            demo: None,
+        })
+    }
+
     pub(crate) fn demo(observer: Arc<dyn SessionObserver>) -> Arc<Self> {
         let (tx, rx) = mpsc::channel();
         let counters = Arc::new(Counters::default());
@@ -555,6 +584,173 @@ mod jetkvm_input {
                 Some(Hid::Move(x.trim().parse().ok()?, y.trim().parse().ok()?))
             }
             _ => None,
+        }
+    }
+}
+
+/// Input through a PiKVM: the same mrext messages translated into PiKVM
+/// USB HID events over `/api/ws`.
+mod pikvm_input {
+    use super::jetkvm_input::{translate, Hid};
+    use super::*;
+    use kvms_capture::pikvm::{self as pk, Connection, State, POINTER_MAX};
+
+    pub(super) struct Worker {
+        address: String,
+        observer: Arc<dyn SessionObserver>,
+        rx: Receiver<Cmd>,
+        counters: Arc<Counters>,
+        status: Option<Arc<MisterSession>>,
+        pending: (f64, f64),
+        last_flush: Instant,
+        buttons: u8,
+    }
+
+    impl Worker {
+        pub(super) fn new(
+            address: String,
+            observer: Arc<dyn SessionObserver>,
+            rx: Receiver<Cmd>,
+            counters: Arc<Counters>,
+            status: Option<Arc<MisterSession>>,
+        ) -> Self {
+            Self { address, observer, rx, counters, status, pending: (0.0, 0.0), last_flush: Instant::now(), buttons: 0 }
+        }
+
+        pub(super) fn run(mut self) {
+            loop {
+                self.observer.on_state(ConnectionState::Connecting);
+                let reason = match pk::shared(&self.address) {
+                    Ok(conn) => match conn.wait_hid(Duration::from_secs(10)) {
+                        Ok(()) => {
+                            self.counters.connected.store(1, Ordering::Relaxed);
+                            self.observer.on_state(ConnectionState::Connected);
+                            let exit = self.serve(&conn);
+                            self.counters.connected.store(0, Ordering::Relaxed);
+                            match exit {
+                                None => break,
+                                Some(reason) => reason,
+                            }
+                        }
+                        Err(e) => e,
+                    },
+                    Err(e) => e,
+                };
+                self.observer.on_state(ConnectionState::Disconnected { reason });
+                if self.idle(RECONNECT_DELAY) {
+                    break;
+                }
+            }
+            if let Some(s) = self.status.take() {
+                s.disconnect();
+            }
+            self.observer.on_state(ConnectionState::Disconnected { reason: "closed".into() });
+        }
+
+        fn serve(&mut self, conn: &Connection) -> Option<String> {
+            self.pending = (0.0, 0.0);
+            loop {
+                let mut next = match self.rx.recv_timeout(MOUSE_FLUSH) {
+                    Ok(cmd) => Some(cmd),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return None,
+                };
+                while let Some(cmd) = next.take() {
+                    self.counters.queued.fetch_sub(1, Ordering::Relaxed);
+                    match cmd {
+                        Cmd::Shutdown => {
+                            self.flush_mouse(conn);
+                            self.release(conn);
+                            return None;
+                        }
+                        Cmd::Move(dx, dy) => {
+                            self.pending.0 += dx;
+                            self.pending.1 += dy;
+                        }
+                        Cmd::Send(m) => {
+                            self.flush_mouse(conn);
+                            self.send(conn, &m);
+                        }
+                        Cmd::Delay(d) => {
+                            self.flush_mouse(conn);
+                            thread::sleep(d);
+                        }
+                    }
+                    next = self.rx.try_recv().ok();
+                }
+                if self.last_flush.elapsed() >= MOUSE_FLUSH {
+                    self.flush_mouse(conn);
+                }
+                if let State::Closed(why) = conn.state() {
+                    return Some(why);
+                }
+            }
+        }
+
+        fn idle(&mut self, wait: Duration) -> bool {
+            let until = Instant::now() + wait;
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                match self.rx.recv_timeout(left) {
+                    Ok(Cmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => return true,
+                    Ok(_) => {
+                        self.counters.queued.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
+
+        fn flush_mouse(&mut self, conn: &Connection) {
+            let (x, y) = (self.pending.0.trunc(), self.pending.1.trunc());
+            if x == 0.0 && y == 0.0 {
+                return;
+            }
+            self.pending.0 -= x;
+            self.pending.1 -= y;
+            self.last_flush = Instant::now();
+            for (x, y) in split_move(x as i32, y as i32) {
+                conn.mouse_relative(x as i8, y as i8, self.buttons);
+                self.counters.sent.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn release(&mut self, conn: &Connection) {
+            self.buttons = 0;
+            conn.mouse_relative(0, 0, 0);
+        }
+
+        fn send(&mut self, conn: &Connection, m: &str) {
+            match translate(m) {
+                Some(Hid::Key(usage, down)) => conn.key(usage, down),
+                Some(Hid::Button(bit, down)) => {
+                    if down {
+                        self.buttons |= bit;
+                    } else {
+                        self.buttons &= !bit;
+                    }
+                    conn.mouse_button(bit, down);
+                }
+                Some(Hid::Pos(x, y)) => {
+                    let scale = |v: u32| v.min(1000) * POINTER_MAX / 1000;
+                    conn.pointer(scale(x), scale(y), self.buttons);
+                }
+                Some(Hid::Move(x, y)) => {
+                    for (x, y) in split_move(x, y) {
+                        conn.mouse_relative(x as i8, y as i8, self.buttons);
+                    }
+                }
+                None => {
+                    if let Some(s) = &self.status {
+                        s.send_message(m.to_string());
+                    }
+                    return;
+                }
+            }
+            self.counters.sent.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
