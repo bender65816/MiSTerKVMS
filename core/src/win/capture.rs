@@ -97,6 +97,8 @@ struct Shared {
     /// Inputs queued by the hooks and handed to the session.
     queued: AtomicU64,
     handled: AtomicU64,
+    /// The longest an input waited before the session had taken it.
+    slowest_us: AtomicU64,
     /// Over, by itself or by force: nothing may hook or clip any more.
     ended: AtomicBool,
     on_end: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -114,6 +116,7 @@ impl Shared {
             doing: AtomicU8::new(WAITING),
             queued: AtomicU64::new(0),
             handled: AtomicU64::new(0),
+            slowest_us: AtomicU64::new(0),
             ended: AtomicBool::new(false),
             on_end: Mutex::new(Some(on_end)),
             finished: Mutex::new(false),
@@ -260,14 +263,36 @@ enum Input {
     Move(f64, f64),
 }
 
+/// How movement went during one capture, for the log.
+#[derive(Default)]
+struct MoveStats {
+    moves: u64,
+    /// Largest single move, in pixels either way.
+    largest: i32,
+    /// Moves seen while the pointer wasn't at the centre, and the furthest.
+    off_center: u64,
+    furthest: i32,
+}
+
+impl MoveStats {
+    fn add(&mut self, moved: (i32, i32), off: (i32, i32)) {
+        self.moves += 1;
+        self.largest = self.largest.max(moved.0.abs()).max(moved.1.abs());
+        if off != (0, 0) {
+            self.off_center += 1;
+            self.furthest = self.furthest.max(off.0.abs()).max(off.1.abs());
+        }
+    }
+}
+
 /// Hands the hooks' input to the session, and watches the capture thread.
-fn forward(rx: Receiver<Input>, session: Arc<MisterSession>, shared: Arc<Shared>) {
+fn forward(rx: Receiver<(Instant, Input)>, session: Arc<MisterSession>, shared: Arc<Shared>) {
     // SAFETY: this thread's own priority. On a PC busy compiling, input
     // still has to get through.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(input) => {
+            Ok((seen, input)) => {
                 match input {
                     Input::Key(usage, down) => {
                         if session.key_event(usage, down) == KeyResult::ExitCapture {
@@ -277,6 +302,7 @@ fn forward(rx: Receiver<Input>, session: Arc<MisterSession>, shared: Arc<Shared>
                     Input::Button(button, down) => session.mouse_button(button, down),
                     Input::Move(dx, dy) => session.mouse_move(dx, dy),
                 }
+                shared.slowest_us.fetch_max(seen.elapsed().as_micros() as u64, Ordering::Relaxed);
                 shared.handled.fetch_add(1, Ordering::Relaxed);
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -298,7 +324,8 @@ fn forward(rx: Receiver<Input>, session: Arc<MisterSession>, shared: Arc<Shared>
 /// State the hook and window procedures reach (they run on this thread).
 struct Ctx {
     shared: Arc<Shared>,
-    tx: Sender<Input>,
+    tx: Sender<(Instant, Input)>,
+    stats: MoveStats,
     target: CaptureTarget,
     module: HINSTANCE,
     hooked: Instant,
@@ -323,7 +350,7 @@ struct Ctx {
 impl Ctx {
     fn send(&self, input: Input) {
         self.shared.queued.fetch_add(1, Ordering::Relaxed);
-        let _ = self.tx.send(input);
+        let _ = self.tx.send((Instant::now(), input));
     }
 
     /// Input is waiting, but the session hasn't taken any for a while.
@@ -397,7 +424,7 @@ fn hook(shared: &Shared, module: HINSTANCE) -> bool {
     true
 }
 
-fn run(target: CaptureTarget, shared: Arc<Shared>, tx: Sender<Input>, ready: Sender<Result<(), String>>) {
+fn run(target: CaptureTarget, shared: Arc<Shared>, tx: Sender<(Instant, Input)>, ready: Sender<Result<(), String>>) {
     // SAFETY: Win32 calls on this thread with valid arguments; the hooks and
     // window are removed before the thread exits.
     unsafe {
@@ -454,6 +481,7 @@ fn run(target: CaptureTarget, shared: Arc<Shared>, tx: Sender<Input>, ready: Sen
             *c.borrow_mut() = Some(Ctx {
                 shared: shared.clone(),
                 tx,
+                stats: MoveStats::default(),
                 target,
                 module,
                 hooked: Instant::now(),
@@ -504,7 +532,15 @@ fn run(target: CaptureTarget, shared: Arc<Shared>, tx: Sender<Input>, ready: Sen
             register_raw_mouse(null_mut(), true);
         }
         // Before the rest, so the app hears of it whatever happens there.
-        crate::log("capture: end");
+        let moves = with_ctx(|ctx| {
+            let s = &ctx.stats;
+            format!("{} moves, largest {} px, {} off centre by up to {} px", s.moves, s.largest, s.off_center, s.furthest)
+        });
+        crate::log(&format!(
+            "capture: end ({}; slowest input {:.1} ms)",
+            moves.unwrap_or_default(),
+            shared.slowest_us.load(Ordering::Relaxed) as f64 / 1000.0
+        ));
         shared.finish();
         KillTimer(hwnd, TIMER_FOCUS);
         DestroyWindow(hwnd);
@@ -642,8 +678,14 @@ fn mouse(ctx: &mut Ctx, msg: u32, m: &MSLLHOOKSTRUCT) -> bool {
     match msg {
         WM_MOUSEMOVE if !ctx.target.raw_mouse => {
             // The pointer doesn't move (we swallow the event), so where it
-            // would have gone is the accelerated movement.
-            let (dx, dy) = (m.pt.x - ctx.center.x, m.pt.y - ctx.center.y);
+            // would have gone, from where it is, is the accelerated movement.
+            // It should be at the centre, but if it ever isn't, measuring
+            // from there would add the same false step to every move.
+            let mut at = ctx.center;
+            // SAFETY: a plain query; `at` is unchanged if it fails.
+            unsafe { GetCursorPos(&mut at) };
+            let (dx, dy) = (m.pt.x - at.x, m.pt.y - at.y);
+            ctx.stats.add((dx, dy), (at.x - ctx.center.x, at.y - ctx.center.y));
             if dx != 0 || dy != 0 {
                 let scale = ctx.pixels_per_point;
                 ctx.send(Input::Move(dx as f64 / scale, dy as f64 / scale));
@@ -805,7 +847,7 @@ mod tests {
         let (shared, _) = shared();
         let session = MisterSession::demo(Arc::new(Quiet));
         let (tx, rx) = mpsc::channel();
-        tx.send(Input::Key(hid::ESCAPE, true)).unwrap();
+        tx.send((Instant::now(), Input::Key(hid::ESCAPE, true))).unwrap();
         drop(tx);
         forward(rx, session.clone(), shared.clone());
         assert_eq!(shared.handled.load(Ordering::Relaxed), 1);
@@ -855,6 +897,14 @@ mod tests {
         assert!(stopped_in < STOP_WAIT, "had to be forced");
         assert!(clip.right - clip.left > 1, "still clipped");
         assert_eq!(ends.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn move_stats_count_moves_from_off_centre() {
+        let mut s = MoveStats::default();
+        s.add((3, -9), (0, 0));
+        s.add((1, 1), (-4, 2));
+        assert_eq!((s.moves, s.largest, s.off_center, s.furthest), (2, 9, 1, 4));
     }
 
     #[test]
