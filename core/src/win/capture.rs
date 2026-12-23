@@ -11,20 +11,35 @@
 //!
 //! Capture ends on the release chord, when our window loses the foreground,
 //! or when `stop` is called.
+//!
+//! The user must always get the mouse back, so nothing here may depend on
+//! everything else being healthy:
+//!
+//! - The hooks only queue what they see; a second thread hands it to the
+//!   session. Windows silently drops a hook that takes too long (about
+//!   300 ms), and then neither the mouse nor the release chord gets through.
+//! - The hooks are put back every second, in case Windows dropped them.
+//! - Each thread watches the other. If one stops making progress, the mouse
+//!   and keyboard are given back, and the log says where it was.
+//! - `stop` waits only so long: the app's UI thread calls it.
 
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::ptr::null_mut;
-use std::sync::mpsc;
-use std::sync::{Arc, Once};
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_NUMLOCK, VK_PAUSE};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_NUMLOCK, VK_PAUSE, VK_RBUTTON};
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP,
     RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
@@ -49,50 +64,184 @@ pub struct CaptureTarget {
     pub raw_mouse: bool,
 }
 
+/// How long either thread may go without progress before capture is ended.
+const STALLED: Duration = Duration::from_secs(2);
+/// How long `stop` waits for the capture thread to let go by itself.
+const STOP_WAIT: Duration = Duration::from_millis(500);
+/// How often the hooks are put back.
+const REHOOK: Duration = Duration::from_secs(1);
+
+/// What the capture thread is doing, for the log if it gets stuck.
+const DOING: [&str; 6] = ["waiting for input", "keyboard hook", "mouse hook", "raw input", "timer", "letting go"];
+const WAITING: u8 = 0;
+const KEYBOARD: u8 = 1;
+const MOUSE: u8 = 2;
+const RAW_INPUT: u8 = 3;
+const TIMER: u8 = 4;
+const LETTING_GO: u8 = 5;
+
+/// Milliseconds since the first call.
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// One capture, as every thread involved sees it.
+struct Shared {
+    thread_id: AtomicU32,
+    keyboard: AtomicIsize,
+    mouse: AtomicIsize,
+    /// When the capture thread last did something, and what.
+    alive_ms: AtomicU64,
+    doing: AtomicU8,
+    /// Inputs queued by the hooks and handed to the session.
+    queued: AtomicU64,
+    handled: AtomicU64,
+    /// Over, by itself or by force: nothing may hook or clip any more.
+    ended: AtomicBool,
+    on_end: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    finished: Mutex<bool>,
+    finished_changed: Condvar,
+}
+
+impl Shared {
+    fn new(on_end: Box<dyn FnOnce() + Send>) -> Arc<Self> {
+        Arc::new(Self {
+            thread_id: AtomicU32::new(0),
+            keyboard: AtomicIsize::new(0),
+            mouse: AtomicIsize::new(0),
+            alive_ms: AtomicU64::new(now_ms()),
+            doing: AtomicU8::new(WAITING),
+            queued: AtomicU64::new(0),
+            handled: AtomicU64::new(0),
+            ended: AtomicBool::new(false),
+            on_end: Mutex::new(Some(on_end)),
+            finished: Mutex::new(false),
+            finished_changed: Condvar::new(),
+        })
+    }
+
+    fn progress(&self, doing: u8) {
+        self.doing.store(doing, Ordering::Relaxed);
+        self.alive_ms.store(now_ms(), Ordering::Relaxed);
+    }
+
+    fn doing(&self) -> &'static str {
+        DOING[self.doing.load(Ordering::Relaxed) as usize]
+    }
+
+    fn stalled(&self) -> bool {
+        now_ms().saturating_sub(self.alive_ms.load(Ordering::Relaxed)) > STALLED.as_millis() as u64
+    }
+
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    /// Ask the capture thread to end.
+    fn quit(&self) {
+        // SAFETY: harmless if the thread has exited.
+        unsafe { PostThreadMessageW(self.thread_id.load(Ordering::Relaxed), WM_QUIT, 0, 0) };
+    }
+
+    /// Give the keyboard and mouse back, from any thread. False if that was
+    /// done before.
+    fn let_go(&self) -> bool {
+        if self.ended.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        unhook(self.keyboard.swap(0, Ordering::SeqCst));
+        unhook(self.mouse.swap(0, Ordering::SeqCst));
+        // SAFETY: null lifts the clip.
+        unsafe { ClipCursor(std::ptr::null()) };
+        true
+    }
+
+    /// Tell whoever started the capture that it's over (once).
+    fn finish(&self) {
+        let on_end = self.on_end.lock().unwrap().take();
+        if let Some(f) = on_end {
+            f();
+        }
+        *self.finished.lock().unwrap() = true;
+        self.finished_changed.notify_all();
+    }
+
+    fn force_end(&self, why: &str) {
+        if self.let_go() {
+            crate::log(&format!("capture: released by force: {why}"));
+            self.finish();
+        }
+        self.quit();
+    }
+}
+
+fn unhook(hook: isize) {
+    if hook != 0 {
+        // SAFETY: a hook this module installed; fails harmlessly if Windows
+        // has dropped it.
+        unsafe { UnhookWindowsHookEx(hook as HHOOK) };
+    }
+}
+
 pub struct WinCapture {
-    thread_id: u32,
-    thread: Option<JoinHandle<()>>,
+    shared: Arc<Shared>,
 }
 
 impl WinCapture {
-    /// Start capturing into `session`. `on_end` runs on the capture thread
-    /// after everything is released, however capture ended.
+    /// Start capturing into `session`. `on_end` runs once, on whichever
+    /// thread ended it, after the keyboard and mouse are released; not if
+    /// this returns an error.
     pub fn start(
         target: CaptureTarget,
         session: Arc<MisterSession>,
         on_end: Box<dyn FnOnce() + Send>,
     ) -> Result<Self, String> {
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let thread = thread::Builder::new()
-            .name("win-capture".into())
-            .spawn(move || run(target, session, on_end, ready_tx))
+        let shared = Shared::new(on_end);
+        let (tx, rx) = mpsc::channel();
+        let forward_shared = shared.clone();
+        thread::Builder::new()
+            .name("win-capture-input".into())
+            .spawn(move || forward(rx, session, forward_shared))
             .map_err(|e| e.to_string())?;
-        match ready_rx.recv() {
-            Ok(Ok(thread_id)) => Ok(Self { thread_id, thread: Some(thread) }),
-            Ok(Err(e)) => {
-                let _ = thread.join();
-                Err(e)
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let run_shared = shared.clone();
+        thread::Builder::new()
+            .name("win-capture".into())
+            .spawn(move || run(target, run_shared, tx, ready_tx))
+            .map_err(|e| e.to_string())?;
+        match ready_rx.recv_timeout(STALLED) {
+            Ok(Ok(())) => Ok(Self { shared }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                shared.on_end.lock().unwrap().take();
+                shared.force_end("it didn't start");
+                Err("capture didn't start".into())
             }
-            Err(_) => Err("capture thread failed".into()),
         }
     }
 
-    /// End capture and wait until everything is released.
-    pub fn stop(mut self) {
+    /// End capture. Everything is released when this returns, by force if
+    /// the capture thread doesn't do it in time.
+    pub fn stop(self) {
         self.shutdown();
     }
 
     pub fn is_running(&self) -> bool {
-        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+        !self.shared.ended()
     }
 
-    fn shutdown(&mut self) {
-        if let Some(t) = self.thread.take() {
-            // SAFETY: posting to a thread id we own; harmless if it has exited.
-            unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
-            if t.thread().id() != thread::current().id() {
-                let _ = t.join();
-            }
+    fn shutdown(&self) {
+        if self.shared.ended() {
+            return;
+        }
+        self.shared.quit();
+        let finished = self.shared.finished.lock().unwrap();
+        let (finished, _) = self.shared.finished_changed.wait_timeout_while(finished, STOP_WAIT, |f| !*f).unwrap();
+        let done = *finished;
+        drop(finished);
+        if !done {
+            self.shared.force_end(&format!("asked to stop, still busy ({})", self.shared.doing()));
         }
     }
 }
@@ -103,10 +252,62 @@ impl Drop for WinCapture {
     }
 }
 
+/// What the hooks saw.
+#[derive(Debug, Clone, Copy)]
+enum Input {
+    Key(u16, bool),
+    Button(MouseButton, bool),
+    Move(f64, f64),
+}
+
+/// Hands the hooks' input to the session, and watches the capture thread.
+fn forward(rx: Receiver<Input>, session: Arc<MisterSession>, shared: Arc<Shared>) {
+    // SAFETY: this thread's own priority. On a PC busy compiling, input
+    // still has to get through.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(input) => {
+                match input {
+                    Input::Key(usage, down) => {
+                        if session.key_event(usage, down) == KeyResult::ExitCapture {
+                            shared.quit();
+                        }
+                    }
+                    Input::Button(button, down) => session.mouse_button(button, down),
+                    Input::Move(dx, dy) => session.mouse_move(dx, dy),
+                }
+                shared.handled.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            // The capture thread is done, and all its input delivered.
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if shared.ended() {
+            break;
+        }
+        if shared.stalled() {
+            shared.force_end(&format!("the capture thread is stuck ({})", shared.doing()));
+            break;
+        }
+    }
+    // Last, so no key press still queued stays held on the MiSTer.
+    session.release_all();
+}
+
 /// State the hook and window procedures reach (they run on this thread).
 struct Ctx {
-    session: Arc<MisterSession>,
+    shared: Arc<Shared>,
+    tx: Sender<Input>,
     target: CaptureTarget,
+    module: HINSTANCE,
+    hooked: Instant,
+    /// How much the session had taken when it last made progress.
+    handled: (u64, Instant),
+    /// Keys and buttons (virtual keys) already down when capture started.
+    /// Windows saw them go down, so it must see them come up, or it thinks
+    /// they're held: the click or Ctrl+Shift+K that started the capture.
+    held_before: HeldBefore,
     center: POINT,
     /// Display scaling where the pointer sits (2.0 at 200%). Accelerated
     /// movement is divided by it, so it's in points like on macOS and the
@@ -117,6 +318,40 @@ struct Ctx {
     pending_ctrl: Option<u32>,
     /// Last absolute raw position (tablets, remote desktop).
     last_absolute: Option<(i32, i32)>,
+}
+
+impl Ctx {
+    fn send(&self, input: Input) {
+        self.shared.queued.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send(input);
+    }
+
+    /// Input is waiting, but the session hasn't taken any for a while.
+    fn session_stuck(&mut self) -> bool {
+        let handled = self.shared.handled.load(Ordering::Relaxed);
+        if handled != self.handled.0 || handled == self.shared.queued.load(Ordering::Relaxed) {
+            self.handled = (handled, Instant::now());
+        }
+        self.handled.1.elapsed() > STALLED
+    }
+}
+
+struct HeldBefore([bool; 256]);
+
+impl HeldBefore {
+    fn now() -> Self {
+        // SAFETY: a plain query. The top bit: down now.
+        Self(std::array::from_fn(|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0))
+    }
+
+    /// Whether Windows should see this event: the release of something held
+    /// since before capture (once).
+    fn let_through(&mut self, vk: u32, down: bool) -> bool {
+        match self.0.get_mut(vk as usize) {
+            Some(held) if !down => std::mem::take(held),
+            _ => false,
+        }
+    }
 }
 
 thread_local! {
@@ -137,15 +372,39 @@ const fn utf16z<const N: usize>(s: &str) -> [u16; N] {
     out
 }
 
-fn run(
-    target: CaptureTarget,
-    session: Arc<MisterSession>,
-    on_end: Box<dyn FnOnce() + Send>,
-    ready: mpsc::Sender<Result<u32, String>>,
-) {
+/// Install both hooks, then remove the ones before (so no input slips by).
+fn hook(shared: &Shared, module: HINSTANCE) -> bool {
+    // SAFETY: the procedures live as long as the process.
+    let (keyboard, mouse) = unsafe {
+        (
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0) as isize,
+            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0) as isize,
+        )
+    };
+    if keyboard == 0 || mouse == 0 {
+        unhook(keyboard);
+        unhook(mouse);
+        return false;
+    }
+    unhook(shared.keyboard.swap(keyboard, Ordering::SeqCst));
+    unhook(shared.mouse.swap(mouse, Ordering::SeqCst));
+    if shared.ended() {
+        // Released by force meanwhile, perhaps before these were stored.
+        unhook(shared.keyboard.swap(0, Ordering::SeqCst));
+        unhook(shared.mouse.swap(0, Ordering::SeqCst));
+        return false;
+    }
+    true
+}
+
+fn run(target: CaptureTarget, shared: Arc<Shared>, tx: Sender<Input>, ready: Sender<Result<(), String>>) {
     // SAFETY: Win32 calls on this thread with valid arguments; the hooks and
     // window are removed before the thread exits.
     unsafe {
+        shared.thread_id.store(GetCurrentThreadId(), Ordering::Relaxed);
+        // The hooks do next to nothing, but Windows drops them if they're
+        // late, e.g. with every core busy compiling.
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         let module = GetModuleHandleW(null_mut());
         static REGISTER: Once = Once::new();
         REGISTER.call_once(|| {
@@ -167,6 +426,8 @@ fn run(
 
         // A 1-pixel window under the pointer: it hides the pointer and
         // receives Raw Input. Never activated, so focus stays with the app.
+        // Not owned by the app's window: that would join this thread's input
+        // queue to the UI thread's, and either could then hold up the other.
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
             CLASS_NAME.as_ptr(),
@@ -176,14 +437,14 @@ fn run(
             center.y,
             1,
             1,
-            target.window as HWND,
+            null_mut(),
             null_mut(),
             module,
             null_mut(),
         );
         if hwnd.is_null() {
+            shared.ended.store(true, Ordering::SeqCst);
             let _ = ready.send(Err("could not create the capture window".into()));
-            on_end();
             return;
         }
         SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
@@ -191,8 +452,13 @@ fn run(
 
         CTX.with(|c| {
             *c.borrow_mut() = Some(Ctx {
-                session: session.clone(),
+                shared: shared.clone(),
+                tx,
                 target,
+                module,
+                hooked: Instant::now(),
+                handled: (0, Instant::now()),
+                held_before: HeldBefore::now(),
                 center,
                 pixels_per_point: pixels_per_point(center),
                 pending_ctrl: None,
@@ -200,18 +466,11 @@ fn run(
             })
         });
 
-        let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0);
-        let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
-        if keyboard.is_null() || mouse.is_null() {
-            for hook in [keyboard, mouse] {
-                if !hook.is_null() {
-                    UnhookWindowsHookEx(hook);
-                }
-            }
+        if !hook(&shared, module) {
+            shared.ended.store(true, Ordering::SeqCst);
             DestroyWindow(hwnd);
             CTX.with(|c| c.borrow_mut().take());
             let _ = ready.send(Err("could not install the keyboard/mouse hooks".into()));
-            on_end();
             return;
         }
         let raw = target.raw_mouse && register_raw_mouse(hwnd, false);
@@ -225,7 +484,8 @@ fn run(
             if raw { "on" } else { "off" },
             pixels_per_point(center)
         ));
-        let _ = ready.send(Ok(GetCurrentThreadId()));
+        shared.progress(WAITING);
+        let _ = ready.send(Ok(()));
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -233,19 +493,25 @@ fn run(
             DispatchMessageW(&msg);
         }
 
-        KillTimer(hwnd, TIMER_FOCUS);
-        if raw {
+        shared.progress(LETTING_GO);
+        // False: released by force already, and maybe captured again since,
+        // so leave the pointer alone.
+        let ours = shared.let_go();
+        if ours {
+            SetCursorPos(original.x, original.y);
+        }
+        if raw && ours {
             register_raw_mouse(null_mut(), true);
         }
-        UnhookWindowsHookEx(keyboard);
-        UnhookWindowsHookEx(mouse);
-        ClipCursor(std::ptr::null());
-        DestroyWindow(hwnd);
-        SetCursorPos(original.x, original.y);
-        CTX.with(|c| c.borrow_mut().take());
-        session.release_all();
+        // Before the rest, so the app hears of it whatever happens there.
         crate::log("capture: end");
-        on_end();
+        shared.finish();
+        KillTimer(hwnd, TIMER_FOCUS);
+        DestroyWindow(hwnd);
+        // Drops the sender: `forward` delivers what's left, then releases
+        // everything on the MiSTer.
+        let ctx = CTX.with(|c| c.borrow_mut().take());
+        drop(ctx);
     }
 }
 
@@ -276,8 +542,25 @@ unsafe fn clip(center: POINT) {
     unsafe { ClipCursor(&rect) };
 }
 
+/// `with_ctx` for a hook: whether to swallow the event. Notes what the thread
+/// is doing. Lets everything through once capture has ended.
+fn hooked(doing: u8, f: impl FnOnce(&mut Ctx) -> bool) -> bool {
+    with_ctx(|ctx| {
+        if ctx.shared.ended() {
+            return false;
+        }
+        ctx.shared.progress(doing);
+        let swallow = f(ctx);
+        ctx.shared.progress(WAITING);
+        swallow
+    })
+    .unwrap_or(false)
+}
+
 fn with_ctx<R>(f: impl FnOnce(&mut Ctx) -> R) -> Option<R> {
-    CTX.with(|c| c.borrow_mut().as_mut().map(f))
+    // Not borrow_mut: if Windows ever calls a hook while this thread is
+    // already in here, that must not take the app down.
+    CTX.with(|c| c.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
 fn end_capture() {
@@ -290,30 +573,34 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         // SAFETY: for HC_ACTION, lparam points at a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if with_ctx(|ctx| key(ctx, k, down)).is_some() {
+        if hooked(KEYBOARD, |ctx| key(ctx, k, down)) {
             return 1; // swallowed: Windows and other apps don't see it
         }
     }
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
-fn key(ctx: &mut Ctx, k: &KBDLLHOOKSTRUCT, down: bool) {
+/// Whether to swallow it.
+fn key(ctx: &mut Ctx, k: &KBDLLHOOKSTRUCT, down: bool) -> bool {
+    if ctx.held_before.let_through(k.vkCode, down) {
+        return false;
+    }
     let extended = k.flags & LLKHF_EXTENDED != 0;
     // AltGr on non-US layouts: Windows adds a Left Ctrl press before Right
     // Alt, marked with scan code 0x21D, or else with the same timestamp.
     if k.scanCode & 0x200 != 0 {
-        return;
+        return true;
     }
     let is_left_ctrl = k.scanCode == 0x1D && !extended;
     if let Some(time) = ctx.pending_ctrl.take() {
         let is_altgr = k.scanCode == 0x38 && extended && down && k.time == time;
         if !is_altgr {
-            send_key(ctx, 0xE0, true);
+            ctx.send(Input::Key(0xE0, true));
         }
     }
     if is_left_ctrl && down && k.flags & LLKHF_INJECTED == 0 {
         ctx.pending_ctrl = Some(k.time);
-        return;
+        return true;
     }
     let usage = match k.vkCode as u16 {
         VK_PAUSE => Some(0x48),
@@ -321,32 +608,37 @@ fn key(ctx: &mut Ctx, k: &KBDLLHOOKSTRUCT, down: bool) {
         _ => scancode_to_hid(k.scanCode as u16, extended),
     };
     if let Some(usage) = usage {
-        send_key(ctx, usage, down);
+        ctx.send(Input::Key(usage, down));
     }
-}
-
-fn send_key(ctx: &mut Ctx, usage: u16, down: bool) {
-    if ctx.session.key_event(usage, down) == KeyResult::ExitCapture {
-        end_capture();
-    }
+    true
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points at an MSLLHOOKSTRUCT.
         let m = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-        if with_ctx(|ctx| mouse(ctx, wparam as u32, m)).is_some() {
+        if hooked(MOUSE, |ctx| mouse(ctx, wparam as u32, m)) {
             return 1;
         }
     }
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
-fn mouse(ctx: &mut Ctx, msg: u32, m: &MSLLHOOKSTRUCT) {
-    if ctx.pending_ctrl.take().is_some() {
-        send_key(ctx, 0xE0, true);
+/// Whether to swallow it.
+fn mouse(ctx: &mut Ctx, msg: u32, m: &MSLLHOOKSTRUCT) -> bool {
+    let released = match msg {
+        WM_LBUTTONUP => Some(VK_LBUTTON),
+        WM_RBUTTONUP => Some(VK_RBUTTON),
+        WM_MBUTTONUP => Some(VK_MBUTTON),
+        _ => None,
+    };
+    if released.is_some_and(|vk| ctx.held_before.let_through(vk as u32, false)) {
+        return false;
     }
-    let button = |b, down| ctx.session.mouse_button(b, down);
+    if ctx.pending_ctrl.take().is_some() {
+        ctx.send(Input::Key(0xE0, true));
+    }
+    let button = |b, down| ctx.send(Input::Button(b, down));
     match msg {
         WM_MOUSEMOVE if !ctx.target.raw_mouse => {
             // The pointer doesn't move (we swallow the event), so where it
@@ -354,7 +646,7 @@ fn mouse(ctx: &mut Ctx, msg: u32, m: &MSLLHOOKSTRUCT) {
             let (dx, dy) = (m.pt.x - ctx.center.x, m.pt.y - ctx.center.y);
             if dx != 0 || dy != 0 {
                 let scale = ctx.pixels_per_point;
-                ctx.session.mouse_move(dx as f64 / scale, dy as f64 / scale);
+                ctx.send(Input::Move(dx as f64 / scale, dy as f64 / scale));
             }
         }
         WM_LBUTTONDOWN => button(MouseButton::Left, true),
@@ -365,6 +657,41 @@ fn mouse(ctx: &mut Ctx, msg: u32, m: &MSLLHOOKSTRUCT) {
         WM_MBUTTONUP => button(MouseButton::Middle, false),
         _ => {} // wheel, X buttons: mrext has no command for them yet
     }
+    true
+}
+
+/// Every 100 ms; false: capture is over.
+unsafe fn tick(ctx: &mut Ctx, hwnd: HWND) -> bool {
+    if ctx.shared.ended() {
+        return false;
+    }
+    ctx.shared.progress(TIMER);
+    if ctx.session_stuck() {
+        crate::log("capture: the session takes no input; letting go");
+        return false;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    let root = unsafe { GetAncestor(fg, GA_ROOT) };
+    if root != ctx.target.window as HWND && fg != hwnd {
+        return false;
+    }
+    if ctx.hooked.elapsed() >= REHOOK {
+        ctx.hooked = Instant::now();
+        if !hook(&ctx.shared, ctx.module) {
+            crate::log("capture: could not put the hooks back; letting go");
+            return false;
+        }
+    }
+    // Windows drops the clip on some focus changes; put it back. Only with
+    // the hooks in place: a clip alone is a mouse that can't move.
+    unsafe { clip(ctx.center) };
+    if ctx.shared.ended() {
+        // Released by force just now: don't leave the clip on.
+        unsafe { ClipCursor(std::ptr::null()) };
+        return false;
+    }
+    ctx.shared.progress(WAITING);
+    true
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -375,14 +702,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             0
         }
         WM_TIMER if wparam == TIMER_FOCUS => {
-            let in_front = with_ctx(|ctx| unsafe {
-                let fg = GetForegroundWindow();
-                let root = GetAncestor(fg, GA_ROOT);
-                // Windows drops the clip on some focus changes; put it back.
-                clip(ctx.center);
-                root == ctx.target.window as HWND || fg == hwnd
-            });
-            if in_front == Some(false) {
+            if with_ctx(|ctx| unsafe { tick(ctx, hwnd) }) == Some(false) {
                 end_capture();
             }
             0
@@ -408,6 +728,7 @@ unsafe fn raw_input(handle: HRAWINPUT) {
     // SAFETY: dwType says this is mouse data.
     let m = unsafe { data.data.mouse };
     with_ctx(|ctx| {
+        ctx.shared.progress(RAW_INPUT);
         let (dx, dy) = if m.usFlags & MOUSE_MOVE_ABSOLUTE != 0 {
             // Tablets and remote desktop report positions (0..65535 across
             // the screen or the virtual desktop); turn them into movement.
@@ -428,7 +749,122 @@ unsafe fn raw_input(handle: HRAWINPUT) {
             (m.lLastX as f64, m.lLastY as f64)
         };
         if dx != 0.0 || dy != 0.0 {
-            ctx.session.mouse_move(dx, dy);
+            ctx.send(Input::Move(dx, dy));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keymap::hid;
+    use crate::session::{ConnectionState, SessionObserver};
+    use std::sync::atomic::AtomicUsize;
+
+    struct Quiet;
+    impl SessionObserver for Quiet {
+        fn on_state(&self, _: ConnectionState) {}
+        fn on_status(&self, _: String, _: String) {}
+    }
+
+    /// No hooks or clip here: the tests must not touch the PC's own input.
+    fn shared() -> (Arc<Shared>, Arc<AtomicUsize>) {
+        let ends = Arc::new(AtomicUsize::new(0));
+        let count = ends.clone();
+        let shared = Shared::new(Box::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        (shared, ends)
+    }
+
+    #[test]
+    fn a_stuck_capture_thread_is_released_once() {
+        let (shared, ends) = shared();
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        // Nothing ever reports progress; `tx` stays open, as it would.
+        forward(rx, MisterSession::demo(Arc::new(Quiet)), shared.clone());
+        assert!(started.elapsed() >= STALLED && started.elapsed() < STALLED * 3);
+        assert!(shared.ended());
+        shared.force_end("again");
+        assert_eq!(ends.load(Ordering::SeqCst), 1);
+        drop(tx);
+    }
+
+    #[test]
+    fn stop_does_not_wait_for_a_stuck_thread() {
+        let (shared, ends) = shared();
+        let started = Instant::now();
+        WinCapture { shared }.stop();
+        assert!(started.elapsed() < STOP_WAIT * 4);
+        assert_eq!(ends.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn keys_still_queued_at_the_end_are_released() {
+        let (shared, _) = shared();
+        let session = MisterSession::demo(Arc::new(Quiet));
+        let (tx, rx) = mpsc::channel();
+        tx.send(Input::Key(hid::ESCAPE, true)).unwrap();
+        drop(tx);
+        forward(rx, session.clone(), shared.clone());
+        assert_eq!(shared.handled.load(Ordering::Relaxed), 1);
+        // Released: pressing it again is a new press, not a repeat.
+        assert_eq!(session.key_event(hid::ESCAPE, true), KeyResult::Forwarded);
+    }
+
+    /// The real hooks, for about two seconds: takes the PC's mouse and
+    /// keyboard, so only by hand, and only when nobody is using them.
+    /// `cargo test -p kvms-core real_hooks -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_hooks_come_back_after_windows_drops_them() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_MOVE};
+        let window = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) } as isize;
+        let mut before = POINT::default();
+        unsafe { GetCursorPos(&mut before) };
+        let target = CaptureTarget { window, x: before.x - 50, y: before.y - 50, width: 100, height: 100, raw_mouse: false };
+        let ends = Arc::new(AtomicUsize::new(0));
+        let count = ends.clone();
+        let session = MisterSession::demo(Arc::new(Quiet));
+        let capture = WinCapture::start(target, session, Box::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }))
+        .unwrap();
+        let shared = capture.shared.clone();
+        let nudge = || {
+            let handled = shared.handled.load(Ordering::SeqCst);
+            unsafe { mouse_event(MOUSEEVENTF_MOVE, 5, 5, 0, 0) };
+            thread::sleep(Duration::from_millis(100));
+            shared.handled.load(Ordering::SeqCst) > handled
+        };
+        let at_first = nudge();
+        // As when Windows drops a slow hook: it's gone, and nobody is told.
+        unsafe { UnhookWindowsHookEx(shared.mouse.load(Ordering::SeqCst) as HHOOK) };
+        let dropped = !nudge();
+        thread::sleep(REHOOK + Duration::from_millis(300));
+        let back = nudge();
+        let running = capture.is_running();
+        let stopping = Instant::now();
+        capture.stop();
+        let stopped_in = stopping.elapsed();
+        let mut clip = RECT::default();
+        unsafe { GetClipCursor(&mut clip) };
+        println!("first {at_first} dropped {dropped} back {back} running {running} stopped in {stopped_in:?}");
+        assert!(at_first && dropped && back && running);
+        assert!(stopped_in < STOP_WAIT, "had to be forced");
+        assert!(clip.right - clip.left > 1, "still clipped");
+        assert_eq!(ends.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn what_was_held_before_is_let_go_in_windows_once() {
+        let mut held = HeldBefore([false; 256]);
+        held.0[VK_LBUTTON as usize] = true;
+        assert!(!held.let_through(VK_LBUTTON as u32, true));
+        assert!(held.let_through(VK_LBUTTON as u32, false));
+        assert!(!held.let_through(VK_LBUTTON as u32, false));
+        assert!(!held.let_through(VK_RBUTTON as u32, false));
+        assert!(!held.let_through(999, false));
+    }
 }

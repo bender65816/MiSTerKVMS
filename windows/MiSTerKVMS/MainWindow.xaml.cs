@@ -26,6 +26,8 @@ public sealed partial class MainWindow : Window
     /// <summary>Set while the host list is being refilled, so selection
     /// changes from that don't open or close hosts.</summary>
     private bool _updatingList;
+    /// <summary>The window has closed and the core is gone.</summary>
+    private bool _closed;
     private readonly DispatcherTimer _hintTimer = new() { Interval = TimeSpan.FromSeconds(4) };
     private readonly DispatcherTimer _noticeTimer = new() { Interval = TimeSpan.FromSeconds(2.5) };
     private readonly DispatcherTimer _infoTimer = new() { Interval = TimeSpan.FromSeconds(1) };
@@ -39,7 +41,21 @@ public sealed partial class MainWindow : Window
         var icon = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
         if (File.Exists(icon)) AppWindow.SetIcon(icon);
 
-        _core.Event += e => DispatcherQueue.TryEnqueue(() => OnCoreEvent(e));
+        _core.Event += e => DispatcherQueue.TryEnqueue(() =>
+        {
+            // Events still queued when the window closes come after the core
+            // is gone. An exception in here ends the app without reaching
+            // App.UnhandledException, so log it.
+            if (_closed) return;
+            try
+            {
+                OnCoreEvent(e);
+            }
+            catch (Exception x)
+            {
+                Log.Write($"event {e}: {x}");
+            }
+        });
         _hintTimer.Tick += (_, _) => { _hintTimer.Stop(); CaptureHint.Visibility = Visibility.Collapsed; };
         _noticeTimer.Tick += (_, _) => { _noticeTimer.Stop(); ShotNotice.Visibility = Visibility.Collapsed; };
         _infoTimer.Tick += (_, _) => RenderInfo();
@@ -468,9 +484,10 @@ public sealed partial class MainWindow : Window
         StartCapture(force);
     }
 
+    /// <summary>Whatever _state says: it may be a moment behind.</summary>
     private void StopCapture()
     {
-        if (_state.Capturing) _core.Call("stopCapture");
+        if (!_closed) _core.Call("stopCapture");
     }
 
     private void Capture_Click(object sender, RoutedEventArgs e)
@@ -518,6 +535,10 @@ public sealed partial class MainWindow : Window
     private void OnClosed(object sender, WindowEventArgs args)
     {
         StopCapture();
+        _closed = true;
+        _hintTimer.Stop();
+        _noticeTimer.Stop();
+        _infoTimer.Stop();
         _core.Call("close");
         _video?.Dispose();
         _video = null;
