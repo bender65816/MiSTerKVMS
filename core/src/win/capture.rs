@@ -379,6 +379,13 @@ impl HeldBefore {
             _ => false,
         }
     }
+
+    /// Whether this press is only the auto-repeat of a key held since before
+    /// capture. The MiSTer must not get it: its release goes to Windows, so
+    /// the key would stay down on the MiSTer.
+    fn repeats(&self, vk: u32, down: bool) -> bool {
+        down && self.0.get(vk as usize).is_some_and(|held| *held)
+    }
 }
 
 thread_local! {
@@ -486,7 +493,7 @@ fn run(target: CaptureTarget, shared: Arc<Shared>, tx: Sender<(Instant, Input)>,
                 module,
                 hooked: Instant::now(),
                 handled: (0, Instant::now()),
-                held_before: HeldBefore::now(),
+                held_before: HeldBefore([false; 256]),
                 center,
                 pixels_per_point: pixels_per_point(center),
                 pending_ctrl: None,
@@ -501,10 +508,17 @@ fn run(target: CaptureTarget, shared: Arc<Shared>, tx: Sender<(Instant, Input)>,
             let _ = ready.send(Err("could not install the keyboard/mouse hooks".into()));
             return;
         }
+        // With the hooks in place (they only run once this thread waits for
+        // messages), so a release just now isn't missed.
+        with_ctx(|ctx| ctx.held_before = HeldBefore::now());
         let raw = target.raw_mouse && register_raw_mouse(hwnd, false);
 
         SetCursorPos(center.x, center.y);
         clip(center);
+        if shared.ended() {
+            // Given up on while starting: don't leave the clip on.
+            ClipCursor(std::ptr::null());
+        }
         SetCursor(null_mut());
         SetTimer(hwnd, TIMER_FOCUS, 100, None);
         crate::log(&format!(
@@ -620,6 +634,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 fn key(ctx: &mut Ctx, k: &KBDLLHOOKSTRUCT, down: bool) -> bool {
     if ctx.held_before.let_through(k.vkCode, down) {
         return false;
+    }
+    if ctx.held_before.repeats(k.vkCode, down) {
+        return true;
     }
     let extended = k.flags & LLKHF_EXTENDED != 0;
     // AltGr on non-US layouts: Windows adds a Left Ctrl press before Right
@@ -840,6 +857,16 @@ mod tests {
         WinCapture { shared }.stop();
         assert!(started.elapsed() < STOP_WAIT * 4);
         assert_eq!(ends.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_key_held_since_before_capture_never_reaches_the_mister() {
+        let mut held = HeldBefore(std::array::from_fn(|vk| vk == 0x4B));
+        assert!(held.repeats(0x4B, true) && !held.let_through(0x4B, true));
+        assert!(!held.repeats(0x4B, false) && held.let_through(0x4B, false));
+        // Pressed again: an ordinary key.
+        assert!(!held.repeats(0x4B, true) && !held.let_through(0x4B, false));
+        assert!(!held.repeats(0x41, true) && !held.let_through(0x41, false));
     }
 
     #[test]

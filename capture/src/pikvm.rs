@@ -4,9 +4,7 @@
 //! and HDMI audio arrives via Janus WebRTC Opus (default, zero-SSH) or
 //! optional SSH ALSA LPCM (`hw:tc358743,0`).
 
-use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc};
-use std::thread;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use kvms_pikvm::{
@@ -15,7 +13,7 @@ pub use kvms_pikvm::{
     Found, HidStatus, InfoSummary, State, StreamerStatus, POINTER_MAX,
 };
 
-use crate::{clock, AudioCapture, AudioChunk, CaptureError, PixelFormat, VideoFormat, VideoFrame};
+use crate::{clock, kvm_audio, AudioCapture, CaptureError, PixelFormat, VideoFormat, VideoFrame};
 
 pub const PREFIX: &str = "pikvm://";
 pub const SSH_PREFIX: &str = "pikvm-ssh://";
@@ -52,44 +50,12 @@ pub fn open_audio(address: &str, mode: Option<AudioMode>) -> Result<AudioCapture
         return Err(CaptureError::NotFound("pikvm:// needs an address".into()));
     }
     let chosen_mode = mode.unwrap_or_else(|| audio_mode(address));
-    let auth = credentials(&key).map(|c| c.auth_header());
-    let (pcm_rx, inner_stop) =
-        kvms_pikvm::start_audio(&key, auth, chosen_mode).map_err(|e| CaptureError::Other(format!("PiKVM {key} audio: {e}")))?;
-
-    let (tx, rx) = mpsc::sync_channel::<Result<AudioChunk, CaptureError>>(256);
-    let stop = inner_stop.clone();
-    thread::Builder::new()
-        .name(format!("pikvm-audio-bridge-{key}"))
-        .spawn(move || {
-            for msg in pcm_rx {
-                if inner_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let out = match msg {
-                    Ok(pcm) => {
-                        let frames = pcm.samples.len() as i64 / pcm.channels.max(1) as i64;
-                        let timestamp = clock::now_100ns() - frames * 10_000_000 / pcm.rate.max(1) as i64;
-                        Ok(AudioChunk {
-                            channels: pcm.channels,
-                            rate: pcm.rate,
-                            samples: pcm.samples,
-                            timestamp,
-                        })
-                    }
-                    Err(e) => Err(CaptureError::Lost(e)),
-                };
-                match tx.try_send(out) {
-                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
-                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                        inner_stop.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                }
-            }
-        })
-        .map_err(|e| CaptureError::Other(format!("spawn pikvm audio bridge: {e}")))?;
-
-    Ok(AudioCapture::from_channel(rx, stop, 2, 48000))
+    kvm_audio::open(
+        format!("pikvm-audio-bridge-{key}"),
+        // The credentials each time: they may have changed.
+        move || kvms_pikvm::start_audio(&key, credentials(&key).map(|c| c.auth_header()), chosen_mode),
+        |p| (p.channels, p.rate, p.samples),
+    )
 }
 
 impl Reader {

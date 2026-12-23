@@ -139,17 +139,27 @@ fn audio_loop(device: String, handover: Arc<Mutex<Option<AudioCapture>>>, shared
                 continue;
             }
         };
+        // The last error logged, so audio that keeps failing logs once.
+        let mut logged = String::new();
         while !shared.stop.load(Ordering::Relaxed) {
             match cap.next_chunk(Duration::from_millis(200)) {
                 Ok(Some(chunk)) => {
+                    logged.clear();
                     let planes = deinterleave(&chunk.samples, chunk.channels as usize);
                     let refs: Vec<&[f32]> = planes.iter().map(|p| p.as_slice()).collect();
                     deliver_audio(&shared, &refs, chunk.rate, chunk.timestamp);
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    log(&format!("audio: local capture: {e}"));
-                    break;
+                    let e = e.to_string();
+                    if e != logged {
+                        log(&format!("audio: local capture: {e}"));
+                        logged = e;
+                    }
+                    // A network KVM's audio reconnects by itself.
+                    if !cap.recovers() {
+                        break;
+                    }
                 }
             }
         }

@@ -337,8 +337,11 @@ fn devices(server: &Server) -> serde_json::Value {
     // streams already use, which may be on another network.
     let mut video = video;
     let saved_streams = config::load_streams(server.dir()).streams;
-    let mut jetkvms: Vec<(String, String)> =
-        kvms_core::discover::find_jetkvms().into_iter().map(|j| (j.id, j.name)).collect();
+    let (found_jetkvms, found_pikvms) = std::thread::scope(|s| {
+        let pikvms = s.spawn(kvms_core::discover::find_pikvms);
+        (kvms_core::discover::find_jetkvms(), pikvms.join().unwrap_or_default())
+    });
+    let mut jetkvms: Vec<(String, String)> = found_jetkvms.into_iter().map(|j| (j.id, j.name)).collect();
     for s in &saved_streams {
         if s.jetkvm().is_some() && !jetkvms.iter().any(|(id, _)| *id == s.video) {
             jetkvms.push((s.video.clone(), if s.video_name.is_empty() { s.video.clone() } else { s.video_name.clone() }));
@@ -348,8 +351,7 @@ fn devices(server: &Server) -> serde_json::Value {
         video.push(json!({ "id": id, "name": name, "formats": [], "best": null, "audio": null }));
     }
 
-    let mut pikvms: Vec<(String, String)> =
-        kvms_core::discover::find_pikvms().into_iter().map(|p| (p.id, p.name)).collect();
+    let mut pikvms: Vec<(String, String)> = found_pikvms.into_iter().map(|p| (p.id, p.name)).collect();
     for s in &saved_streams {
         if s.pikvm().is_some() && !pikvms.iter().any(|(id, _)| *id == s.video) {
             pikvms.push((s.video.clone(), if s.video_name.is_empty() { s.video.clone() } else { s.video_name.clone() }));

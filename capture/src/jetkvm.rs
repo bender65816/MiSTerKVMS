@@ -8,9 +8,7 @@
 //! the non-disruptive HTTP Bearer-token API (`set_token` / `HttpClient`), and
 //! optional HDMI I2S audio over SSH ALSA (`set_ssh_audio`).
 
-use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc};
-use std::thread;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use kvms_jetkvm::{
@@ -19,7 +17,7 @@ pub use kvms_jetkvm::{
     UsbDevices, VideoState, IN_USE, POINTER_MAX,
 };
 
-use crate::{clock, AudioCapture, AudioChunk, CaptureError, PixelFormat, VideoFormat, VideoFrame};
+use crate::{clock, kvm_audio, AudioCapture, CaptureError, PixelFormat, VideoFormat, VideoFrame};
 
 pub const PREFIX: &str = "jetkvm://";
 
@@ -52,43 +50,11 @@ pub fn open_audio(address: &str) -> Result<AudioCapture, CaptureError> {
     if key.is_empty() {
         return Err(CaptureError::NotFound("jetkvm:// needs an address".into()));
     }
-    let (pcm_rx, inner_stop) =
-        kvms_jetkvm::start_ssh_audio(&key).map_err(|e| CaptureError::Other(format!("JetKVM {key} audio: {e}")))?;
-
-    let (tx, rx) = mpsc::sync_channel::<Result<AudioChunk, CaptureError>>(256);
-    let stop = inner_stop.clone();
-    thread::Builder::new()
-        .name(format!("jetkvm-audio-bridge-{key}"))
-        .spawn(move || {
-            for msg in pcm_rx {
-                if inner_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let out = match msg {
-                    Ok(pcm) => {
-                        let frames = pcm.samples.len() as i64 / pcm.channels.max(1) as i64;
-                        let timestamp = clock::now_100ns() - frames * 10_000_000 / pcm.rate.max(1) as i64;
-                        Ok(AudioChunk {
-                            channels: pcm.channels,
-                            rate: pcm.rate,
-                            samples: pcm.samples,
-                            timestamp,
-                        })
-                    }
-                    Err(e) => Err(CaptureError::Lost(e)),
-                };
-                match tx.try_send(out) {
-                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
-                    Err(mpsc::TrySendError::Disconnected(_)) => {
-                        inner_stop.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                }
-            }
-        })
-        .map_err(|e| CaptureError::Other(format!("spawn jetkvm audio bridge: {e}")))?;
-
-    Ok(AudioCapture::from_channel(rx, stop, 2, 48000))
+    kvm_audio::open(
+        format!("jetkvm-audio-bridge-{key}"),
+        move || kvms_jetkvm::start_ssh_audio(&key),
+        |p| (p.channels, p.rate, p.samples),
+    )
 }
 
 impl Reader {

@@ -17,6 +17,7 @@ mod clock;
 #[cfg(windows)]
 mod ds;
 pub mod jetkvm;
+mod kvm_audio;
 #[cfg(windows)]
 mod mf;
 pub mod pattern;

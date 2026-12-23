@@ -245,7 +245,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "pikvms",
         command: "pikvms",
-        description: "List PiKVMs on this computer's networks (id pikvm://<address>, address, model, auth_required). Takes about a second.",
+        description: "List PiKVMs on this computer's networks (id pikvm://<address>, address, name, authRequired). Takes about a second.",
         read_only: true,
         params: &[],
     },

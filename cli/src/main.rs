@@ -565,19 +565,17 @@ fn jetkvm_http_mouse(http: &kvms_jetkvm::HttpClient, action: MouseCmd) -> Result
 /// Passive screenshot (`--peek`): uses PiKVM `/api/streamer/snapshot` or JetKVM v2
 /// HTTP `/api/screenshot` (with Bearer token) without disrupting any active viewer.
 fn peek_screenshot(s: &Settings, out: &Path, full: bool) -> Result<Value, String> {
-    let (jpeg, source) = if let Some(addr) = s.pikvm() {
+    // A stream wins over a local device, as for the other commands.
+    let direct = s.stream.is_empty();
+    let (jpeg, source) = if let Some(addr) = s.pikvm().filter(|_| direct) {
         let creds = kvms_pikvm::credentials(&addr);
         (kvms_pikvm::snapshot(&addr, creds.as_ref())?, "pikvm-peek")
-    } else if let Some(addr) = s.jetkvm() {
-        if let Some(http) = kvms_jetkvm::HttpClient::for_address(&addr) {
-            (http.screenshot(None)?, "jetkvm-peek")
-        } else {
-            let src = Source::open(video_source(s)?)?;
-            let f = src.fresh_frame(Duration::from_secs(5))?;
-            let area = f.area(full);
-            f.save_png(out, area)?;
-            return Ok(json!({ "path": out, "source": "capture", "width": area.w, "height": area.h }));
-        }
+    } else if let Some(addr) = s.jetkvm().filter(|_| direct) {
+        // Without a token the only way is the JetKVM's one session, which
+        // is what --peek promises not to touch.
+        let http = kvms_jetkvm::HttpClient::for_address(&addr)
+            .ok_or("--peek needs the JetKVM's API token (jetkvm_token in local.settings.json, or JETKVM_TOKEN)")?;
+        (http.screenshot(None)?, "jetkvm-peek")
     } else {
         let src = Source::open(video_source(s)?)?;
         let f = src.fresh_frame(Duration::from_secs(5))?;
@@ -684,8 +682,11 @@ fn video_source(s: &Settings) -> Result<session::SessionSource, String> {
 }
 
 fn status(s: &Settings) -> Result<Value, String> {
-    let mister = if s.jetkvm_input().is_some() && jetkvm_http_input(s).is_some() && s.mister_host.is_empty() {
-        json!({ "host": "", "connected": true, "transport": "jetkvm-http" })
+    let mister = if let (Some(http), true) = (jetkvm_http_input(s), s.mister_host.is_empty()) {
+        match http.usb_emulation_state() {
+            Ok(on) => json!({ "host": "", "connected": on, "transport": "jetkvm-http" }),
+            Err(e) => json!({ "host": "", "connected": false, "error": e }),
+        }
     } else if s.pikvm_input().is_some() && s.mister_host.is_empty() {
         let addr = s.pikvm_input().unwrap();
         let creds = kvms_pikvm::credentials(&addr);
