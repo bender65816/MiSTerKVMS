@@ -1091,6 +1091,15 @@ impl Controller {
         self.inner.notify(ControllerEvent::Changed);
     }
 
+    /// Whether the shell's host list is folded away.
+    pub fn host_list_hidden(&self) -> bool {
+        self.inner.store.data().host_list_hidden
+    }
+
+    pub fn set_host_list_hidden(&self, hidden: bool) {
+        self.inner.store.change(|d| d.host_list_hidden = hidden);
+    }
+
     /// The --auto-capture launch switch: capture automatically this run,
     /// whatever the setting. Not saved.
     pub fn force_auto_capture(&self) {

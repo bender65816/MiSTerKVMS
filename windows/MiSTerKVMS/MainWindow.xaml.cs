@@ -65,7 +65,8 @@ public sealed partial class MainWindow : Window
         if (Environment.GetCommandLineArgs().Contains("--auto-capture")) _core.Call("forceAutoCapture");
         AutoCaptureButton.IsChecked = _core.Call<bool>("autoCapture");
         BuildReleaseKeysMenu();
-        _core.Call("setHostPreviews", new { on = true });
+        ShowHostList(!_core.Call<bool>("hostListHidden"));
+        AppMenu.Loaded += (_, _) => TurnEllipsis(AppMenu);
         HostList.SizeChanged += (_, _) => SizePictures();
         Root.Loaded += (_, _) =>
         {
@@ -209,7 +210,7 @@ public sealed partial class MainWindow : Window
             PlaceholderTitle.Text = _profiles.Count == 0 ? "No hosts" : "Select a host";
             PlaceholderDetail.Text = _profiles.Count == 0
                 ? "Add a MiSTer: a stream from MiSTerKVMS Capture, or a capture card on this PC."
-                : "Choose a MiSTer on the left to connect.";
+                : "Choose a MiSTer in the host list to connect.";
             return;
         }
         PlaceholderIcon.Glyph = "";
@@ -362,6 +363,45 @@ public sealed partial class MainWindow : Window
     }
 
     // MARK: Hosts
+
+    private void HostList_Click(object sender, RoutedEventArgs e)
+    {
+        bool show = HostPane.Visibility == Visibility.Collapsed;
+        _core.Call("setHostListHidden", new { hidden = !show });
+        ShowHostList(show);
+    }
+
+    /// <summary>Show the host list, or fold it away and give its width to
+    /// the picture. Hidden, the hosts' pictures aren't fetched.</summary>
+    private void ShowHostList(bool show)
+    {
+        HostPane.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        HostColumn.Width = new GridLength(show ? 260 : 0);
+        HostListIcon.Glyph = show ? "\uE89F" : "\uE8A0"; // ClosePane, OpenPane
+        var name = show ? "Hide the host list" : "Show the host list";
+        ToolTipService.SetToolTip(HostListButton, name);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(HostListButton, name);
+        _core.Call("setHostPreviews", new { on = show });
+    }
+
+    /// <summary>Stand a command bar's "…" upright, to tell the app's menu
+    /// from the toolbar's next to it. The icon is inside the control's
+    /// template, with no property for it.</summary>
+    private static void TurnEllipsis(DependencyObject parent)
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is FontIcon { Name: "EllipsisIcon" } icon)
+            {
+                icon.Height = double.NaN; // the template's 3 px would clip it
+                icon.RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5);
+                icon.RenderTransform = new RotateTransform { Angle = 90 };
+                return;
+            }
+            TurnEllipsis(child);
+        }
+    }
 
     private void HostList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {

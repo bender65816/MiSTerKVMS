@@ -284,6 +284,11 @@ fn call(c: &Arc<Controller>, r: Value) -> Result<Value, String> {
             c.set_auto_capture(arg(&r, "on")?);
             done
         }
+        "hostListHidden" => Ok(json!(c.host_list_hidden())),
+        "setHostListHidden" => {
+            c.set_host_list_hidden(arg(&r, "hidden")?);
+            done
+        }
         "forceAutoCapture" => {
             c.force_auto_capture();
             done

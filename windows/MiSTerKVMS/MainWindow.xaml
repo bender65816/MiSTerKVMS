@@ -9,12 +9,12 @@
 
     <Grid x:Name="Root">
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="260" />
+            <ColumnDefinition x:Name="HostColumn" Width="260" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
         <!-- Hosts -->
-        <Grid Grid.Column="0" Padding="8,8,4,8" RowSpacing="8">
+        <Grid x:Name="HostPane" Grid.Column="0" Padding="8,8,4,8" RowSpacing="8">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
@@ -59,13 +59,27 @@
 
         <!-- Session -->
         <Grid Grid.Column="1" Margin="4,0,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
 
-            <CommandBar x:Name="Toolbar" DefaultLabelPosition="Right" HorizontalAlignment="Left"
+            <!-- Side by side, so a narrow window moves the toolbar's buttons
+                 into its own menu instead of under the app's. -->
+            <Button x:Name="HostListButton" Click="HostList_Click" Margin="0,0,4,0" VerticalAlignment="Center"
+                    Style="{StaticResource SubtleButtonStyle}">
+                <!-- Mirrored: the glyphs draw a pane on the right. -->
+                <FontIcon x:Name="HostListIcon" FontSize="16" RenderTransformOrigin="0.5,0.5">
+                    <FontIcon.RenderTransform><ScaleTransform ScaleX="-1" /></FontIcon.RenderTransform>
+                </FontIcon>
+            </Button>
+            <CommandBar x:Name="Toolbar" Grid.Column="1" DefaultLabelPosition="Right" HorizontalAlignment="Left"
                         IsEnabled="False" Background="Transparent">
                 <AppBarButton x:Name="MenuButton" Label="MiSTer Menu" Click="Menu_Click"
                               ToolTipService.ToolTip="Sends F12, which opens the MiSTer menu (OSD). You can also press F12 while capturing.">
@@ -177,7 +191,7 @@
                 </CommandBar.SecondaryCommands>
             </CommandBar>
 
-            <CommandBar Grid.Row="0" HorizontalAlignment="Right" DefaultLabelPosition="Collapsed" Background="Transparent">
+            <CommandBar x:Name="AppMenu" Grid.Column="2" DefaultLabelPosition="Collapsed" Background="Transparent">
                 <CommandBar.SecondaryCommands>
                     <AppBarButton Label="Export hosts…" Click="Export_Click">
                         <AppBarButton.Icon><FontIcon Glyph="&#xEDE1;" /></AppBarButton.Icon>
@@ -211,7 +225,7 @@
 
             <!-- Video: the core draws into VideoHost's composition visual;
                  everything after it in this grid draws on top. -->
-            <Grid x:Name="VideoArea" Grid.Row="1" Background="Black" CornerRadius="8,0,0,0"
+            <Grid x:Name="VideoArea" Grid.Row="1" Grid.ColumnSpan="3" Background="Black" CornerRadius="8,0,0,0"
                   PointerPressed="Video_PointerPressed" PointerWheelChanged="Video_PointerWheelChanged">
                 <Grid x:Name="VideoHost" />
 
@@ -281,7 +295,7 @@
             </Grid>
 
             <!-- Status bar -->
-            <Grid Grid.Row="2" Padding="12,6" ColumnSpacing="12">
+            <Grid Grid.Row="2" Grid.ColumnSpan="3" Padding="12,6" ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="Auto" />

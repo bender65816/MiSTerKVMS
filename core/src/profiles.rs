@@ -320,6 +320,8 @@ pub struct AppData {
     /// Capture keyboard and mouse as soon as a host connects. Off, a host
     /// connects for watching: clicking the picture or Capture captures.
     pub auto_capture: bool,
+    /// The host list is folded away, so the picture has the whole window.
+    pub host_list_hidden: bool,
     /// The keys that give the keyboard and mouse back from capture.
     pub release_chord: crate::input::ReleaseChord,
     /// The identity each capture server host answered with first (host id
@@ -338,6 +340,7 @@ impl Default for AppData {
             stats_on_change: false,
             screenshot_stamp: true,
             auto_capture: false,
+            host_list_hidden: false,
             release_chord: Default::default(),
             server_keys: Default::default(),
         }
