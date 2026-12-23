@@ -18,7 +18,7 @@ pub mod audio;
 pub mod hid;
 mod tls;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -392,7 +392,8 @@ pub fn scan(addresses: Vec<Ipv4Addr>, timeout: Duration) -> Vec<Found> {
     }
     let (tx, rx) = mpsc::channel();
     let work = Arc::new(Mutex::new(addresses.into_iter()));
-    let threads = 32usize;
+    // As many as kvms-jetkvm: a /24 in about a second.
+    let threads = 128usize;
     let mut handles = Vec::with_capacity(threads);
     for _ in 0..threads {
         let work = work.clone();
@@ -785,10 +786,9 @@ fn control_loop(
     stop: Arc<AtomicBool>,
 ) {
     let _ = ws.get_ref().get_ref().set_nonblocking(true);
-    let mut cur_buttons = 0u8;
-    let mut cur_mods = 0u8;
-    let mut cur_keys = [0u8; 6];
+    let mut held = Held::default();
     let mut last_ping = Instant::now();
+    let mut last_heard = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
         // Wait briefly for HID commands so input wakes up immediately without spinning CPU.
@@ -801,15 +801,14 @@ fn control_loop(
         let mut sent = 0u64;
         let mut pending = first;
         while let Some(cmd) = pending {
-            let res = handle_hid_cmd(&mut ws, cmd, &mut cur_buttons, &mut cur_mods, &mut cur_keys, &mut sent);
-            if let Err(e) = res {
+            if let Err(e) = handle_hid_cmd(&mut ws, cmd, &mut held, &mut sent) {
                 set_closed(&shared, format!("PiKVM control: {e}"));
                 return;
             }
             pending = match rx.try_recv() {
                 Ok(c) => Some(c),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Disconnected) => None,
             };
         }
         if sent > 0 {
@@ -818,7 +817,11 @@ fn control_loop(
 
         // Drain incoming messages from /api/ws (pings, state updates, close)
         loop {
-            match ws.read() {
+            let message = ws.read();
+            if message.is_ok() {
+                last_heard = Instant::now();
+            }
+            match message {
                 Ok(tungstenite::Message::Ping(p)) => {
                     let _ = ws.send(tungstenite::Message::Pong(p));
                 }
@@ -853,24 +856,80 @@ fn control_loop(
             }
         }
 
-        if last_ping.elapsed() >= Duration::from_secs(20) {
+        // Unplugged or off the network: TCP alone takes many minutes to say so.
+        if last_heard.elapsed() >= SILENT {
+            set_closed(&shared, "the PiKVM stopped answering".into());
+            return;
+        }
+        if last_ping.elapsed() >= PING {
             last_ping = Instant::now();
             let _ = ws.send(tungstenite::Message::Ping(Vec::new().into()));
         }
         let _ = ws.flush();
+    }
+
+    // Closing: what's still queued is mostly releases. Send it, then let go
+    // of anything left, so nothing stays held on the MiSTer.
+    let mut sent = 0u64;
+    let queued: Vec<HidCmd> = rx.try_iter().collect();
+    for cmd in queued {
+        if handle_hid_cmd(&mut ws, cmd, &mut held, &mut sent).is_err() {
+            return;
+        }
+    }
+    for cmd in held.releases() {
+        if handle_hid_cmd(&mut ws, cmd, &mut held, &mut sent).is_err() {
+            return;
+        }
+    }
+    let _ = ws.close(None);
+    let _ = ws.flush();
+}
+
+/// How often the control connection is pinged, and how long the PiKVM may
+/// say nothing at all before it's taken for gone.
+const PING: Duration = Duration::from_secs(10);
+const SILENT: Duration = Duration::from_secs(30);
+
+/// What's held down on the PiKVM's USB keyboard and mouse.
+#[derive(Default)]
+struct Held {
+    buttons: u8,
+    /// Keys pressed one at a time (`HidCmd::Key`).
+    single: BTreeSet<u8>,
+    /// The last full keyboard state (`HidCmd::Keyboard`).
+    mods: u8,
+    keys: [u8; 6],
+}
+
+impl Held {
+    /// The commands that let go of everything.
+    fn releases(&self) -> Vec<HidCmd> {
+        let mut out: Vec<HidCmd> = self.single.iter().map(|&usage| HidCmd::Key { usage, down: false }).collect();
+        if self.mods != 0 || self.keys != [0; 6] {
+            out.push(HidCmd::Keyboard { modifiers: 0, keys: [0; 6] });
+        }
+        if self.buttons != 0 {
+            out.push(HidCmd::MouseRelative { dx: 0, dy: 0, buttons: Some(0) });
+        }
+        out
     }
 }
 
 fn handle_hid_cmd(
     ws: &mut tungstenite::WebSocket<tls::TlsStream>,
     cmd: HidCmd,
-    cur_buttons: &mut u8,
-    cur_mods: &mut u8,
-    cur_keys: &mut [u8; 6],
+    held: &mut Held,
     sent: &mut u64,
 ) -> Result<(), String> {
+    let Held { buttons: cur_buttons, single, mods: cur_mods, keys: cur_keys } = held;
     match cmd {
         HidCmd::Key { usage, down } => {
+            if down {
+                single.insert(usage);
+            } else {
+                single.remove(&usage);
+            }
             if let Some(code) = hid::hid_to_web_code(usage) {
                 let ev = json!({"event_type": "key", "event": {"key": code, "state": down}}).to_string();
                 ws_send_text(ws, ev)?;
@@ -994,12 +1053,15 @@ fn media_loop(
                         }
                     }
                     shared.0.lock().unwrap().stats.video_packets += 1;
-                    // Drop oldest if decoder falls behind, but prefer keeping keyframes.
+                    // If the decoder falls behind, skip to the next keyframe:
+                    // the pictures after a missing one would decode to garbage.
                     match video_tx.try_send(nal.to_vec()) {
                         Ok(()) => {}
                         Err(mpsc::TrySendError::Full(data)) => {
                             if is_key {
                                 let _ = video_tx.send(data);
+                            } else {
+                                got_keyframe = false;
                             }
                         }
                         Err(mpsc::TrySendError::Disconnected(_)) => return,
@@ -1096,6 +1158,18 @@ mod tests {
     fn contains_sps_detects_annex_b_sps() {
         assert!(contains_sps(&[0, 0, 0, 1, 0x67, 0x42]));
         assert!(!contains_sps(&[0, 0, 0, 1, 0x41, 0x9A]));
+    }
+
+    #[test]
+    fn closing_releases_everything_held() {
+        assert!(Held::default().releases().is_empty());
+        let held = Held { buttons: 1, single: BTreeSet::from([0x04, 0xE0]), mods: 2, keys: [5, 0, 0, 0, 0, 0] };
+        let r = held.releases();
+        assert!(matches!(r[0], HidCmd::Key { usage: 0x04, down: false }));
+        assert!(matches!(r[1], HidCmd::Key { usage: 0xE0, down: false }));
+        assert!(matches!(r[2], HidCmd::Keyboard { modifiers: 0, keys: [0, 0, 0, 0, 0, 0] }));
+        assert!(matches!(r[3], HidCmd::MouseRelative { dx: 0, dy: 0, buttons: Some(0) }));
+        assert_eq!(r.len(), 4);
     }
 
     #[test]

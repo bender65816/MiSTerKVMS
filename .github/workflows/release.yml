@@ -90,9 +90,11 @@ jobs:
           check mac testflight-mac
           check android play
 
+  # Every Apple job runs on xcode-27 (macOS 27, Xcode 27): macos-26 runners
+  # are often out of capacity, and then the job is cancelled unstarted.
   build-mac:
     needs: version
-    runs-on: macos-26
+    runs-on: xcode-27
     env:
       VERSION: ${{ needs.version.outputs.version }}
       MISTERKVMS_VERSION: ${{ needs.version.outputs.version }}
@@ -115,7 +117,7 @@ jobs:
       # kvms-jetkvm too: its signaling has to keep pinging on Windows (the
       # JetKVM drops a session that's silent for 90 s).
       - name: Test core
-        run: cargo test -p kvms-core -p kvms-jetkvm
+        run: cargo test -p kvms-core -p kvms-jetkvm -p kvms-pikvm
 
       - name: Import Developer ID certificate
         id: cert
@@ -228,7 +230,7 @@ jobs:
       # kvms-jetkvm too: its signaling has to keep pinging on Windows (the
       # JetKVM drops a session that's silent for 90 s).
       - name: Test core
-        run: cargo test -p kvms-core -p kvms-jetkvm
+        run: cargo test -p kvms-core -p kvms-jetkvm -p kvms-pikvm
 
       - name: Build and package
         shell: pwsh
@@ -284,7 +286,7 @@ jobs:
       # kvms-jetkvm too: its signaling has to keep pinging on Windows (the
       # JetKVM drops a session that's silent for 90 s).
       - name: Test core
-        run: cargo test -p kvms-core -p kvms-jetkvm
+        run: cargo test -p kvms-core -p kvms-jetkvm -p kvms-pikvm
 
       - name: Build and package
         run: scripts/build-linux.sh
@@ -346,9 +348,7 @@ jobs:
     needs: version
     if: github.event_name == 'pull_request' || needs.version.outputs.ios_changed == 'true'
     # Xcode 27 (the iOS 27 SDK), which App Store Connect requires from April
-    # 2027 (ITMS-90725); macos-26 stops at Xcode 26.6. A GitHub preview
-    # image for now (actions/runner-images#14404): back to macos-26 if it
-    # misbehaves, until the deadline.
+    # 2027 (ITMS-90725); macos-26 stops at Xcode 26.6.
     runs-on: xcode-27
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -434,7 +434,7 @@ jobs:
   build-mac-appstore:
     needs: version
     if: github.event_name == 'pull_request' || needs.version.outputs.mac_changed == 'true'
-    runs-on: macos-26
+    runs-on: xcode-27
     env:
       VERSION: ${{ needs.version.outputs.version }}
       BUILD_NUMBER: ${{ github.run_number }}

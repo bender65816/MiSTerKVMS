@@ -72,10 +72,27 @@ else \
     exec arecord -q -D hw:0,0 -f S16_LE -r 48000 -c 2 -t raw -; \
 fi";
 
+/// `ssh`, without a console window flashing up on Windows.
+fn ssh() -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new("ssh");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 fn run_ssh_audio(hostname: &str, tx: &SyncSender<Result<AudioPcm, String>>, stop: &Arc<AtomicBool>) -> Result<(), String> {
     let target = if hostname.contains('@') { hostname.to_string() } else { format!("root@{hostname}") };
-    let mut child = Command::new("ssh")
-        .args(["-o", "LogLevel=ERROR", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", &target, REMOTE_CMD])
+    let mut child = ssh()
+        .args(["-o", "LogLevel=ERROR", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"])
+        // Notice a dead connection, or this waits for sound forever.
+        .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"])
+        // "--": an address is never an option.
+        .args(["--", &target, REMOTE_CMD])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

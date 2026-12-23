@@ -712,10 +712,16 @@ fn audio_loop(stream: Arc<Stream>) {
             st.audio_error.clear();
         }
         let mut last_chunk = Instant::now();
+        let mut failed = false;
         while !stream.stopped() {
             match cap.next_chunk(SILENCE_CHECK) {
                 Ok(Some(chunk)) => {
                     last_chunk = Instant::now();
+                    if std::mem::take(&mut failed) {
+                        log(&format!("stream '{}': audio is back", stream.config.name));
+                        logged.clear();
+                        stream.status.lock().unwrap().audio_error.clear();
+                    }
                     let packet = AudioPacket { channels: chunk.channels as u8, rate: chunk.rate, samples: chunk.samples, timestamp: chunk.timestamp };
                     silence.sent(&packet);
                     send_audio(&stream, Arc::new(packet));
@@ -730,7 +736,11 @@ fn audio_loop(stream: Arc<Stream>) {
                 }
                 Err(e) => {
                     audio_failed(&stream, &mut logged, "stopped", &e.to_string());
-                    break;
+                    // A network KVM's audio reconnects by itself.
+                    if !cap.recovers() {
+                        break;
+                    }
+                    failed = true;
                 }
             }
         }

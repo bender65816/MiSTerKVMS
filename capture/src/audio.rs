@@ -74,6 +74,7 @@ pub struct AudioChunk {
 pub struct AudioCapture {
     rx: Receiver<Result<AudioChunk, CaptureError>>,
     stop: Arc<AtomicBool>,
+    recovers: bool,
     pub channels: u16,
     pub rate: u32,
 }
@@ -81,7 +82,17 @@ pub struct AudioCapture {
 impl AudioCapture {
     /// Audio fed by a video backend (a card's own audio pin).
     pub(crate) fn from_channel(rx: Receiver<Result<AudioChunk, CaptureError>>, stop: Arc<AtomicBool>, channels: u16, rate: u32) -> Self {
-        Self { rx, stop, channels, rate }
+        Self { rx, stop, recovers: false, channels, rate }
+    }
+
+    /// Audio that reconnects by itself after an error (kvm_audio.rs).
+    pub(crate) fn reconnecting(rx: Receiver<Result<AudioChunk, CaptureError>>, stop: Arc<AtomicBool>, channels: u16, rate: u32) -> Self {
+        Self { rx, stop, recovers: true, channels, rate }
+    }
+
+    /// Whether to keep reading after an error: more audio may come.
+    pub fn recovers(&self) -> bool {
+        self.recovers && !self.stop.load(Ordering::Relaxed)
     }
 
     /// Set when the capture is dropped, for a backend that runs its own thread.
@@ -124,7 +135,7 @@ impl AudioCapture {
             })
             .map_err(|e| CaptureError::Other(e.to_string()))?;
         let (channels, rate) = ready_rx.recv().map_err(|e| CaptureError::Other(e.to_string()))??;
-        Ok(Self { rx, stop, channels, rate })
+        Ok(Self { rx, stop, recovers: false, channels, rate })
     }
 
     /// The next chunk, or None after `timeout`.

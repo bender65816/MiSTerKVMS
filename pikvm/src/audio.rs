@@ -116,6 +116,9 @@ rate = ctypes.c_uint(48000)
 dirp = ctypes.c_int(0)
 assert asound.snd_pcm_hw_params_set_rate_near(pcm, hw, ctypes.byref(rate), ctypes.byref(dirp)) == 0
 assert asound.snd_pcm_hw_params(pcm, hw) == 0
+if rate.value != 48000:
+    sys.stderr.write(f"HDMI audio is {rate.value} Hz, not 48000 (MiSTer.ini: hdmi_audio_96k=0)\n")
+    sys.exit(2)
 asound.snd_pcm_hw_params_free(hw)
 
 period = 480
@@ -125,7 +128,9 @@ try:
     while True:
         n = asound.snd_pcm_readi(pcm, buf, period)
         if n < 0:
-            asound.snd_pcm_recover(pcm, n, 1)
+            if asound.snd_pcm_recover(pcm, n, 1) < 0:
+                sys.stderr.write(f"HDMI audio stopped ({n})\n")
+                sys.exit(3)
             continue
         out.write(bytes(buf)[: n * 4])
         out.flush()
@@ -135,11 +140,28 @@ finally:
     asound.snd_pcm_close(pcm)
 "#;
 
+/// `ssh`, without a console window flashing up on Windows.
+fn ssh() -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new("ssh");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 fn run_ssh_alsa_audio(host: &str, tx: &SyncSender<Result<AudioPcm, String>>, stop: &Arc<AtomicBool>) -> Result<(), String> {
     let (hostname, _) = host_port(host);
     let target = if hostname.contains('@') { hostname.to_string() } else { format!("root@{hostname}") };
-    let mut child = Command::new("ssh")
-        .args(["-o", "LogLevel=ERROR", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", &target, "python3", "-"])
+    let mut child = ssh()
+        .args(["-o", "LogLevel=ERROR", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"])
+        // Notice a dead connection, or this waits for sound forever.
+        .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"])
+        // "--": an address is never an option.
+        .args(["--", &target, "python3", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -206,6 +228,9 @@ fn local_udp_for(peer_ip: IpAddr) -> Result<(UdpSocket, SocketAddr), String> {
     let local = sock.local_addr().map_err(|e| format!("udp local_addr: {e}"))?;
     Ok((sock, local))
 }
+
+/// How long WebRTC may take to connect.
+const WEBRTC_CONNECT: Duration = Duration::from_secs(15);
 
 enum JanusSignal {
     Candidate(String),
@@ -416,6 +441,8 @@ fn run_janus_audio(
     let mut pcm_scratch = vec![0i16; 5760 * 2]; // up to 120ms stereo Opus frame
     let mut udp_buf = vec![0u8; 2048];
     let mut result = Ok(());
+    let started = Instant::now();
+    let mut connected = false;
 
     'main: while !stop.load(Ordering::Relaxed) {
         while let Ok(sig) = sig_rx.try_recv() {
@@ -441,6 +468,9 @@ fn run_janus_audio(
                 Ok(Output::Transmit(t)) => {
                     let _ = sock.send_to(&t.contents, t.destination);
                 }
+                Ok(Output::Event(Event::IceConnectionStateChange(
+                    IceConnectionState::Connected | IceConnectionState::Completed,
+                ))) => connected = true,
                 Ok(Output::Event(Event::IceConnectionStateChange(IceConnectionState::Disconnected))) => {
                     result = Err("janus WebRTC audio disconnected".into());
                     break 'main;
@@ -464,6 +494,11 @@ fn run_janus_audio(
             }
         };
 
+        if !connected && started.elapsed() >= WEBRTC_CONNECT {
+            result = Err("no WebRTC connection to the PiKVM for audio (is UDP blocked by a firewall?)".into());
+            break;
+        }
+
         let wait = timeout
             .saturating_duration_since(Instant::now())
             .clamp(Duration::from_millis(1), Duration::from_millis(20));
@@ -481,7 +516,9 @@ fn run_janus_audio(
                 }
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Input::Timeout(Instant::now()),
-            Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset) => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset) => {
+                Input::Timeout(Instant::now())
+            }
             Err(e) => {
                 result = Err(format!("janus udp: {e}"));
                 break;

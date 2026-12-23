@@ -412,7 +412,7 @@ function kvmFields(s) {
     $("fJetToken").placeholder = tokSaved ? "saved (type to change)" : "none";
     $("fJetTokenClearRow").hidden = !tokSaved;
     $("fJetTokenClear").checked = false;
-    $("fJetSshAudio").checked = !!(s && s.config.jetkvmSshAudio);
+    $("fJetSshAudio").checked = $("fAudio").value === `card:${id}`;
     $("fInput").value = s && s.config.input === "mrext" ? "mrext" : "auto";
   }
   if (pi) {
@@ -550,6 +550,13 @@ $("fVideo").onchange = () => {
   kvmFields(editing ? state.streams.find(s => s.config.name === editing && s.config.video === id) : null);
   editorPreview();
 };
+// The JetKVM's own sound is one choice shown twice: the box and the list agree.
+$("fJetSshAudio").onchange = () => {
+  const own = `card:${$("fVideo").value}`;
+  if ($("fJetSshAudio").checked) $("fAudio").value = own;
+  else if ($("fAudio").value === own) $("fAudio").value = "";
+};
+$("fAudio").onchange = () => { $("fJetSshAudio").checked = $("fAudio").value === `card:${$("fVideo").value}`; };
 $("jetkvmAdd").onsubmit = ev => {
   ev.preventDefault();
   const address = $("jetkvmAddress").value.trim().replace(/^(jetkvm|https?):\/\//, "").replace(/\/+$/, "");
@@ -609,8 +616,7 @@ $("editor").onsubmit = async ev => {
     config.clearJetkvmPassword = $("fJetClear").checked;
     config.jetkvmToken = $("fJetToken").value;
     config.clearJetkvmToken = $("fJetTokenClear").checked;
-    config.jetkvmSshAudio = $("fJetSshAudio").checked;
-    if (config.jetkvmSshAudio && !config.audio) config.audio = `card:${id}`;
+    config.jetkvmSshAudio = config.audio === `card:${id}`;
   } else if (isPikvm(id)) {
     config.format = null;
     config.input = $("fPikvmInput").value;

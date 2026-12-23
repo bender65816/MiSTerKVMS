@@ -206,8 +206,14 @@ pub fn capture_cards() -> Vec<CaptureCard> {
             CaptureCard { audio, formats: card_formats(&d.formats), id: d.id, name: d.name }
         })
         .collect();
-    cards.extend(find_jetkvms().into_iter().map(|j| CaptureCard { id: j.id, name: j.name, audio: String::new(), formats: Vec::new() }));
-    cards.extend(find_pikvms().into_iter().map(|p| CaptureCard {
+    let (jetkvms, pikvms) = std::thread::scope(|s| {
+        let pikvms = s.spawn(find_pikvms);
+        (find_jetkvms(), pikvms.join().unwrap_or_default())
+    });
+    cards.extend(jetkvms.into_iter().map(|j| CaptureCard { id: j.id, name: j.name, audio: String::new(), formats: Vec::new() }));
+    // Only PiKVMs without a login: the pickers that show this list (Mac,
+    // Windows) have nowhere to enter one yet. Linux has a PiKVM section.
+    cards.extend(pikvms.into_iter().filter(|p| !p.auth_required).map(|p| CaptureCard {
         audio: format!("card:pikvm://{}", p.address),
         id: p.id,
         name: p.name,
