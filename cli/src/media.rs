@@ -199,11 +199,148 @@ pub fn write_wav(path: &Path, samples: &[f32], channels: u32, rate: u32) -> Resu
     std::fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Audio DSP summary computed from captured PCM samples.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AudioDspStats {
+    pub frames: usize,
+    pub rate: u32,
+    pub channels: u32,
+    pub peak_l: u16,
+    pub peak_r: u16,
+    pub peak_dbfs: f64,
+    pub rms_l: f64,
+    pub rms_r: f64,
+    pub active_window_rms: f64,
+    pub freq_est_hz: f64,
+}
+
+/// Analyze interleaved 16-bit PCM (`channels` >= 1) and return peak/RMS/frequency stats.
+pub fn analyze_pcm_i16(samples: &[i16], channels: u32, rate: u32) -> Option<AudioDspStats> {
+    let ch = channels.max(1) as usize;
+    let frames = samples.len() / ch;
+    if frames == 0 || rate == 0 {
+        return None;
+    }
+    let mut peak_l: u32 = 0;
+    let mut peak_r: u32 = 0;
+    let mut sum_sq_l: f64 = 0.0;
+    let mut sum_sq_r: f64 = 0.0;
+
+    for f in 0..frames {
+        let l = samples[f * ch] as i32;
+        let r = if ch >= 2 { samples[f * ch + 1] as i32 } else { l };
+        let al = l.unsigned_abs();
+        let ar = r.unsigned_abs();
+        if al > peak_l {
+            peak_l = al;
+        }
+        if ar > peak_r {
+            peak_r = ar;
+        }
+        sum_sq_l += (l as f64) * (l as f64);
+        sum_sq_r += (r as f64) * (r as f64);
+    }
+
+    let max_peak = peak_l.max(peak_r);
+    let peak_dbfs = if max_peak > 0 {
+        (20.0 * (max_peak as f64 / 32768.0).log10() * 10.0).round() / 10.0
+    } else {
+        -120.0
+    };
+    let rms_l = ((sum_sq_l / frames as f64).sqrt() * 10.0).round() / 10.0;
+    let rms_r = ((sum_sq_r / frames as f64).sqrt() * 10.0).round() / 10.0;
+
+    // Loudest 100 ms window for active RMS and zero-crossing fundamental estimate.
+    let win = ((rate as usize) / 10).max(1).min(frames);
+    let mut best_start = 0usize;
+    let mut best_energy = -1.0f64;
+    let mut i = 0usize;
+    while i + win <= frames {
+        let mut e = 0.0f64;
+        for f in i..(i + win) {
+            let l = samples[f * ch] as f64;
+            let r = if ch >= 2 { samples[f * ch + 1] as f64 } else { l };
+            e += l * l + r * r;
+        }
+        if e > best_energy {
+            best_energy = e;
+            best_start = i;
+        }
+        i += win;
+    }
+    let active_window_rms = if best_energy >= 0.0 {
+        ((best_energy / (2.0 * win as f64)).sqrt() * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    let mut crossings = 0usize;
+    let mut prev = (samples[best_start * ch] as i32) >= 0;
+    for f in (best_start + 1)..(best_start + win) {
+        let cur = (samples[f * ch] as i32) >= 0;
+        if cur != prev {
+            crossings += 1;
+            prev = cur;
+        }
+    }
+    let dur_win = win as f64 / rate as f64;
+    let freq_est_hz = if active_window_rms > 50.0 && dur_win > 0.0 {
+        (((crossings as f64) / (2.0 * dur_win)) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    Some(AudioDspStats {
+        frames,
+        rate,
+        channels,
+        peak_l: peak_l.min(u16::MAX as u32) as u16,
+        peak_r: peak_r.min(u16::MAX as u32) as u16,
+        peak_dbfs,
+        rms_l,
+        rms_r,
+        active_window_rms,
+        freq_est_hz,
+    })
+}
+
+/// Analyze interleaved `f32` audio (`-1.0..=1.0`).
+pub fn analyze_audio_f32(samples: &[f32], channels: u32, rate: u32) -> Option<AudioDspStats> {
+    if samples.is_empty() {
+        return None;
+    }
+    let pcm: Vec<i16> = samples.iter().map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16).collect();
+    analyze_pcm_i16(&pcm, channels, rate)
+}
+
+/// Decode audio track from a recorded media file (`.mp4`, `.mov`, `.mkv`, `.wav`) via `ffmpeg`
+/// and compute DSP stats (best-effort; returns `None` if no audio track or `ffmpeg` missing).
+pub fn analyze_file_audio(path: &Path) -> Option<AudioDspStats> {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-vn", "-f", "s16le", "-ac", "2", "-ar", "48000", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() < 4 {
+        return None;
+    }
+    let pcm: Vec<i16> = out
+        .stdout
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    analyze_pcm_i16(&pcm, 2, 48_000)
+}
+
 pub struct Recording {
     pub frames: u64,
     pub audio_seconds: f64,
     pub size: (u32, u32),
     pub fps: f64,
+    pub audio_dsp: Option<AudioDspStats>,
 }
 
 /// Record for `duration`. `.wav` writes audio only; `.mp4` (needs ffmpeg)
@@ -296,11 +433,46 @@ pub fn record(src: &Source, duration: Duration, out: &Path, full: bool) -> Resul
             return Err("ffmpeg failed adding audio".into());
         }
     }
+    let audio_dsp = analyze_audio_f32(&audio, channels, rate);
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(Recording {
         frames,
         audio_seconds: audio.len() as f64 / channels.max(1) as f64 / rate.max(1) as f64,
         size: (area.w, area.h),
         fps,
+        audio_dsp,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analyze_pcm_measures_440hz_sine() {
+        let rate = 48_000u32;
+        let frames = 48_000usize; // 1.0 s
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f64 / rate as f64;
+            let v = (0.5 * 32767.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as i16;
+            pcm.push(v);
+            pcm.push(v);
+        }
+        let st = analyze_pcm_i16(&pcm, 2, rate).unwrap();
+        assert_eq!(st.frames, frames);
+        assert!((st.peak_l as i32 - 16383).abs() <= 2);
+        assert!((st.peak_dbfs - (-6.0)).abs() <= 0.3);
+        assert!((st.freq_est_hz - 440.0).abs() <= 6.0, "got {} Hz", st.freq_est_hz);
+        assert!(st.active_window_rms > 10_000.0);
+    }
+
+    #[test]
+    fn analyze_pcm_handles_silence() {
+        let pcm = vec![0i16; 9600];
+        let st = analyze_pcm_i16(&pcm, 2, 48_000).unwrap();
+        assert_eq!(st.peak_l, 0);
+        assert_eq!(st.peak_dbfs, -120.0);
+        assert_eq!(st.freq_est_hz, 0.0);
+    }
 }

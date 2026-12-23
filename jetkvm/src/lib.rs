@@ -35,6 +35,12 @@ use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
+pub mod audio;
+pub mod http_api;
+
+pub use audio::{set_ssh_audio, ssh_audio, start_ssh_audio, AudioPcm};
+pub use http_api::{set_token, token, HttpClient, UsbDevices, VideoState};
+
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
 /// hidrpc message types (internal/hidrpc/hidrpc.go).
@@ -187,21 +193,36 @@ pub fn status(host: &str) -> Result<DeviceStatus, String> {
 /// 34: 2200x1125 total at 74.25 MHz), the only mode the JetKVM Mini takes.
 pub const MISTER_1080P30: &str = "video_mode=1920,88,44,148,1080,4,5,36,74250,+hsync,+vsync";
 
+/// Recommended `MiSTer.ini` mode for JetKVM v2 (1080p60 with standard CEA timing).
+pub const MISTER_1080P60: &str = "video_mode=8";
+
+/// Whether `sku` identifies a JetKVM v2 (capable of 1080p60 and HTTP API).
+pub fn is_v2_sku(sku: &str) -> bool {
+    let s = sku.to_ascii_lowercase();
+    s.contains("v2") || (!s.is_empty() && !s.contains("mini"))
+}
+
 /// What to tell someone whose JetKVM connects but shows no picture: the
 /// MiSTer side (MiSTer.ini) is the usual cause. `sku` from `status`.
 pub fn no_picture_help(sku: &str) -> String {
     let common = "Also check the HDMI cable, and restart the MiSTer while the JetKVM is already on.";
-    if sku.contains("mini") {
+    if sku.to_ascii_lowercase().contains("mini") {
         format!(
             "The JetKVM is connected but gets no picture from the MiSTer. The JetKVM Mini only accepts 1080p at 30 Hz, \
              and MiSTer sends 60 Hz by default. In MiSTer.ini on the SD card, set {MISTER_1080P30} and vsync_adjust=0 \
              under [MiSTer] and in every core section that sets its own video_mode, then restart the MiSTer. {common}"
         )
+    } else if is_v2_sku(sku) {
+        format!(
+            "The JetKVM v2 is connected but gets no picture from the MiSTer. In MiSTer.ini on the SD card, set \
+             {MISTER_1080P60} (1080p60), vsync_adjust=0, hdr=0, vrr_mode=0, dvi_mode=0, hdmi_audio_96k=0, and \
+             hdmi_limited=0 under [MiSTer] and in any core section that sets its own video_mode, then restart the MiSTer. {common}"
+        )
     } else {
         format!(
             "The JetKVM is connected but gets no picture from the MiSTer. MiSTer sends the video_mode from MiSTer.ini \
-             whatever the JetKVM supports: try video_mode=0 (720p60) under [MiSTer] and in any core section that sets \
-             its own, then restart the MiSTer. {common}"
+             whatever the JetKVM supports: try video_mode=8 (1080p60) or video_mode=0 (720p60) and vsync_adjust=0 \
+             under [MiSTer] and in any core section that sets its own, then restart the MiSTer. {common}"
         )
     }
 }
@@ -372,6 +393,7 @@ struct Shared {
     frame: Option<Frame>,
     state: Option<State>,
     stats: Stats,
+    video_state: Option<VideoState>,
 }
 
 /// Counters for diagnostics.
@@ -388,6 +410,11 @@ enum Cmd {
     Hid(Vec<u8>),
     Keyframe,
     Rpc(String),
+    RpcCall {
+        method: String,
+        params: serde_json::Value,
+        reply: Sender<Result<serde_json::Value, String>>,
+    },
     Signal(Signal),
     SignalClosed(String),
 }
@@ -399,6 +426,7 @@ enum Signal {
 
 /// An open JetKVM session. Dropping it closes the session.
 pub struct Connection {
+    host: String,
     sku: String,
     tx: Sender<Cmd>,
     shared: Arc<(Mutex<Shared>, Condvar)>,
@@ -542,6 +570,9 @@ impl Connection {
             hid_channel,
             rpc_channel,
             rpc_id: 0,
+            rpc_open: false,
+            rpc_pending: HashMap::new(),
+            video_state_rpc_id: None,
             hid_open: false,
             video_tx,
             asked_keyframe: None,
@@ -553,7 +584,7 @@ impl Connection {
             .spawn(move || worker.run())
             .map_err(|e| e.to_string())?;
 
-        Ok(Self { sku: st.sku, tx, shared, stop, thread: Some(thread) })
+        Ok(Self { host: address_key(host), sku: st.sku, tx, shared, stop, thread: Some(thread) })
     }
 
     pub fn state(&self) -> State {
@@ -593,9 +624,31 @@ impl Connection {
         }
     }
 
-    /// The model, from `/device/status` (e.g. "jetkvm-mini-ethernet").
+    /// The normalized JetKVM host address.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The model, from `/device/status` (e.g. "jetkvm-mini-ethernet" or "jetkvm-v2").
     pub fn sku(&self) -> &str {
         &self.sku
+    }
+
+    /// Last `getVideoState` reported by the device (queried automatically once the
+    /// `rpc` DataChannel opens).
+    pub fn video_state(&self) -> Option<VideoState> {
+        self.shared.0.lock().unwrap().video_state.clone()
+    }
+
+    /// Best known capture frame rate (`getVideoState.fps`, else 60 fps on JetKVM v2,
+    /// 30 fps on JetKVM Mini).
+    pub fn video_fps(&self) -> f32 {
+        if let Some(vs) = &self.shared.0.lock().unwrap().video_state {
+            if vs.fps > 1.0 {
+                return vs.fps;
+            }
+        }
+        if is_v2_sku(&self.sku) { 60.0 } else { 30.0 }
     }
 
     /// Like `wait_frame`, but takes the picture out instead of copying it
@@ -665,6 +718,17 @@ impl Connection {
     /// JETKVM_DEBUG (for diagnostics such as getVideoLogStatus).
     pub fn rpc(&self, method: &str) {
         let _ = self.tx.send(Cmd::Rpc(method.to_string()));
+    }
+
+    /// Call a JSON-RPC method over the WebRTC `rpc` DataChannel and wait for its result.
+    pub fn rpc_call(&self, method: &str, params: serde_json::Value, timeout: Duration) -> Result<serde_json::Value, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(Cmd::RpcCall { method: method.to_string(), params, reply: reply_tx })
+            .map_err(|_| "JetKVM connection closed".to_string())?;
+        reply_rx
+            .recv_timeout(timeout)
+            .map_err(|_| format!("JetKVM RPC {method} timed out"))?
     }
 
     /// Ask the JetKVM for a full picture (a keyframe).
@@ -876,6 +940,9 @@ struct Worker {
     /// JSON-RPC to the device (the web page's "rpc" channel).
     rpc_channel: ChannelId,
     rpc_id: u64,
+    rpc_open: bool,
+    rpc_pending: HashMap<u64, Sender<Result<serde_json::Value, String>>>,
+    video_state_rpc_id: Option<u64>,
     hid_open: bool,
     /// Encoded frames to the decoder thread, which keeps this one free for
     /// the network (decoding 1080p inline let the socket back up).
@@ -970,6 +1037,24 @@ impl Worker {
     fn command(&mut self, cmd: Cmd) -> Result<(), String> {
         match cmd {
             Cmd::Rpc(m) => self.rpc(&m),
+            Cmd::RpcCall { method, params, reply } => {
+                if !self.rpc_open {
+                    let _ = reply.send(Err("JetKVM rpc channel not open yet".into()));
+                } else {
+                    self.rpc_id += 1;
+                    let id = self.rpc_id;
+                    let msg = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
+                    if let Some(mut ch) = self.rtc.channel(self.rpc_channel) {
+                        if let Err(e) = ch.write(false, msg.as_bytes()) {
+                            let _ = reply.send(Err(format!("rpc write: {e}")));
+                        } else {
+                            self.rpc_pending.insert(id, reply);
+                        }
+                    } else {
+                        let _ = reply.send(Err("JetKVM rpc channel unavailable".into()));
+                    }
+                }
+            }
             Cmd::Keyframe => {
                 self.asked_keyframe = None;
                 self.request_keyframe();
@@ -1052,9 +1137,55 @@ impl Worker {
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
                 return Err("connection to the JetKVM lost".into());
             }
+            Event::ChannelOpen(id, _) if id == self.rpc_channel => {
+                self.rpc_open = true;
+                // Query real video resolution & FPS (60 fps on JetKVM v2, 30 fps on Mini)
+                // and trigger an immediate PLI keyframe so first-frame latency stays < 1s.
+                self.rpc_id += 1;
+                let req_id = self.rpc_id;
+                self.video_state_rpc_id = Some(req_id);
+                let msg = serde_json::json!({ "jsonrpc": "2.0", "id": req_id, "method": "getVideoState", "params": {} }).to_string();
+                if let Some(mut ch) = self.rtc.channel(id) {
+                    let _ = ch.write(false, msg.as_bytes());
+                }
+                self.asked_keyframe = None;
+                self.request_keyframe();
+            }
+            Event::ChannelClose(id) if id == self.rpc_channel => {
+                self.rpc_open = false;
+                for (_, reply) in self.rpc_pending.drain() {
+                    let _ = reply.send(Err("JetKVM rpc channel closed".into()));
+                }
+            }
             Event::ChannelData(d) if d.id == self.rpc_channel => {
                 if std::env::var_os("JETKVM_DEBUG").is_some() {
                     eprintln!("rpc: {}", String::from_utf8_lossy(&d.data));
+                }
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&d.data) {
+                    if let Some(id) = v.get("id").and_then(|x| x.as_u64()) {
+                        let res = if let Some(err) = v.get("error").filter(|x| !x.is_null()) {
+                            Err(err.to_string())
+                        } else {
+                            Ok(v.get("result").cloned().unwrap_or(serde_json::Value::Null))
+                        };
+                        if self.video_state_rpc_id == Some(id) {
+                            self.video_state_rpc_id = None;
+                            if let Ok(ref val) = res {
+                                if let Ok(vs) = serde_json::from_value::<VideoState>(val.clone()) {
+                                    self.shared.0.lock().unwrap().video_state = Some(vs);
+                                }
+                            }
+                        }
+                        if let Some(reply) = self.rpc_pending.remove(&id) {
+                            let _ = reply.send(res);
+                        }
+                    } else if v.get("method").and_then(|x| x.as_str()) == Some("videoInputState") {
+                        if let Some(params) = v.get("params") {
+                            if let Ok(vs) = serde_json::from_value::<VideoState>(params.clone()) {
+                                self.shared.0.lock().unwrap().video_state = Some(vs);
+                            }
+                        }
+                    }
                 }
             }
             Event::ChannelOpen(id, _) if id == self.hid_channel => {
@@ -1096,7 +1227,12 @@ impl Worker {
     }
 
     fn request_keyframe(&mut self) {
-        if self.asked_keyframe.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+        let min_gap = if self.shared.0.lock().unwrap().stats.decoded == 0 {
+            Duration::from_millis(150)
+        } else {
+            Duration::from_millis(500)
+        };
+        if self.asked_keyframe.is_some_and(|t| t.elapsed() < min_gap) {
             return;
         }
         self.asked_keyframe = Some(Instant::now());

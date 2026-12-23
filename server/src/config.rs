@@ -32,8 +32,8 @@ pub struct StreamConfig {
     /// apps (OBS…). Missing in older files: on.
     pub enabled: bool,
     /// Where viewers' keyboard and mouse go: "mrext", "jetkvm" (the
-    /// JetKVM's USB: a real USB keyboard and mouse to the MiSTer) or "auto"
-    /// (the JetKVM's when the video is a JetKVM, else mrext).
+    /// JetKVM's USB), "pikvm" (the PiKVM's USB), or "auto" (the KVM's USB
+    /// when the video is a JetKVM or PiKVM, else mrext).
     pub input: String,
     /// The JetKVM's password, when the video is a JetKVM that has one. Kept
     /// in this file (owner-only), never sent to the setup page.
@@ -41,6 +41,20 @@ pub struct StreamConfig {
     /// From the setup page only: remove the saved password.
     #[serde(skip_serializing)]
     pub clear_jetkvm_password: bool,
+    /// Optional JetKVM v2 HTTP API Bearer token (owner-only, write-only).
+    pub jetkvm_token: String,
+    #[serde(skip_serializing)]
+    pub clear_jetkvm_token: bool,
+    /// Enable optional JetKVM v2 SSH ALSA HDMI audio (`card:jetkvm://<addr>`).
+    pub jetkvm_ssh_audio: bool,
+    /// PiKVM HTTP Basic username (empty defaults to "admin").
+    pub pikvm_user: String,
+    /// PiKVM HTTP Basic password (owner-only, never sent to the setup page).
+    pub pikvm_password: String,
+    #[serde(skip_serializing)]
+    pub clear_pikvm_password: bool,
+    /// PiKVM HDMI audio mode: "janus" (default, WebRTC Opus) or "ssh" (ALSA LPCM).
+    pub pikvm_audio_mode: String,
 }
 
 impl StreamConfig {
@@ -51,7 +65,21 @@ impl StreamConfig {
 
     /// The JetKVM whose USB gets the keyboard and mouse, if any.
     pub fn jetkvm_input(&self) -> Option<String> {
-        (self.input != "mrext").then(|| self.jetkvm()).flatten()
+        (!matches!(self.input.as_str(), "mrext" | "pikvm")).then(|| self.jetkvm()).flatten()
+    }
+
+    /// The PiKVM the video comes from (`pikvm://<address>` or `pikvm-ssh://<address>`).
+    pub fn pikvm(&self) -> Option<String> {
+        self.video
+            .strip_prefix("pikvm-ssh://")
+            .or_else(|| self.video.strip_prefix("pikvm://"))
+            .map(|a| a.trim().trim_end_matches('/').to_string())
+            .filter(|a| !a.is_empty())
+    }
+
+    /// The PiKVM whose USB gets the keyboard and mouse, if any.
+    pub fn pikvm_input(&self) -> Option<String> {
+        (!matches!(self.input.as_str(), "mrext" | "jetkvm")).then(|| self.pikvm()).flatten()
     }
 }
 
@@ -70,6 +98,13 @@ impl Default for StreamConfig {
             input: "auto".into(),
             jetkvm_password: String::new(),
             clear_jetkvm_password: false,
+            jetkvm_token: String::new(),
+            clear_jetkvm_token: false,
+            jetkvm_ssh_audio: false,
+            pikvm_user: String::new(),
+            pikvm_password: String::new(),
+            clear_pikvm_password: false,
+            pikvm_audio_mode: String::new(),
         }
     }
 }

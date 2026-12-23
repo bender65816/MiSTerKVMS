@@ -2150,6 +2150,7 @@ dependencies = [
  "cpal",
  "dispatch2",
  "kvms-jetkvm",
+ "kvms-pikvm",
  "libc",
  "objc2",
  "objc2-av-foundation",
@@ -2171,6 +2172,7 @@ dependencies = [
  "kvms-codec",
  "kvms-core",
  "kvms-jetkvm",
+ "kvms-pikvm",
  "memory-stats",
  "mkvm",
  "png",
@@ -2242,6 +2244,22 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "x11rb",
+]
+
+[[package]]
+name = "kvms-pikvm"
+version = "1.0.0"
+dependencies = [
+ "base64",
+ "mousiki",
+ "openh264",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "str0m",
+ "tungstenite",
+ "ureq",
 ]
 
 [[package]]
@@ -2448,6 +2466,18 @@ dependencies = [
  "serde",
  "serde_json",
  "snow",
+]
+
+[[package]]
+name = "mousiki"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "025feef2fc01604ee1fac4ae254b33480574b16210945d0096d665009ba9c666"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "libm",
+ "log",
 ]
 
 [[package]]

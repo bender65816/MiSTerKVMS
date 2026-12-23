@@ -324,6 +324,23 @@ fn call(c: &Arc<Controller>, r: Value) -> Result<Value, String> {
             c.stop_recording();
             done
         }
+        "findPikvms" => to_json(crate::discover::find_pikvms()),
+        "setPikvmCredentials" => {
+            crate::controller::set_pikvm_credentials(arg(&r, "address")?, arg(&r, "user")?, arg(&r, "password")?);
+            done
+        }
+        "setPikvmAudioMode" => {
+            crate::controller::set_pikvm_audio_mode(arg(&r, "address")?, arg(&r, "mode")?);
+            done
+        }
+        "setJetkvmToken" => {
+            crate::controller::set_jetkvm_token(arg(&r, "address")?, arg(&r, "token")?);
+            done
+        }
+        "setJetkvmSshAudio" => {
+            crate::controller::set_jetkvm_ssh_audio(arg(&r, "address")?, arg(&r, "enabled")?);
+            done
+        }
         other => Err(format!("unknown command '{other}'")),
     }
 }

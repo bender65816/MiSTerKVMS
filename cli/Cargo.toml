@@ -19,6 +19,7 @@ kvms-core = { path = "../core" }
 kvms-codec = { path = "../codec" }
 kvms-capture = { path = "../capture" }
 kvms-jetkvm = { path = "../jetkvm" }
+kvms-pikvm = { path = "../pikvm" }
 mkvm = { path = "../mkvm" }
 memory-stats = "1"
 clap = { version = "4", features = ["derive"] }
