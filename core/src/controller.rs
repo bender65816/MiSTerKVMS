@@ -1254,7 +1254,9 @@ impl Controller {
         }
         let target = CaptureTarget { window, x, y, width, height, raw_mouse };
         let me = self.inner.me.clone();
-        let capture = WinCapture::start(
+        // Before it starts, so an end right away isn't overtaken by this.
+        self.inner.set_capturing(true);
+        let started = WinCapture::start(
             target,
             session,
             Box::new(move || {
@@ -1262,11 +1264,18 @@ impl Controller {
                     inner.set_capturing(false);
                 }
             }),
-        )?;
-        *slot = Some(capture);
-        drop(slot);
-        self.inner.set_capturing(true);
-        Ok(())
+        );
+        match started {
+            Ok(capture) => {
+                *slot = Some(capture);
+                Ok(())
+            }
+            Err(e) => {
+                drop(slot);
+                self.inner.set_capturing(false);
+                Err(e)
+            }
+        }
     }
 
     pub fn stop_capture(&self) {
