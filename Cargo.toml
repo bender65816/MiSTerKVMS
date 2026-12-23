@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["capture", "codec", "core", "cli", "jetkvm", "linux", "mkvm", "server", "uniffi-bindgen"]
+members = ["capture", "codec", "core", "cli", "jetkvm", "linux", "mkvm", "pikvm", "server", "uniffi-bindgen"]
 
 [workspace.package]
 version = "1.0.0"
@@ -10,9 +10,8 @@ license = "MIT"
 [profile.release]
 debug = 1
 
-# H.264 decoding (JetKVM video) is far too slow unoptimised: a debug build
-# fell to ~5 fps of ever-older pictures. Optimise the decoder (and the
-# BGRA conversion in kvms-jetkvm) even in dev.
+# H.264 decoding (JetKVM/PiKVM video) and Opus decoding are far too slow
+# unoptimised: a debug build fell to ~5 fps of ever-older pictures.
 [profile.dev.package.openh264-sys2]
 opt-level = 3
 
@@ -20,4 +19,10 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.kvms-jetkvm]
+opt-level = 3
+
+[profile.dev.package.kvms-pikvm]
+opt-level = 3
+
+[profile.dev.package.mousiki]
 opt-level = 3

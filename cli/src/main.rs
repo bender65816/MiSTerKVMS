@@ -6,6 +6,7 @@
 mod jetkvm;
 mod mcp;
 mod media;
+mod pikvm;
 mod session;
 mod settings;
 mod soak;
@@ -73,6 +74,10 @@ enum Cmd {
         /// Keep MiSTer's black borders (capture only).
         #[arg(long)]
         full: bool,
+        /// Passive snapshot (PiKVM /api/streamer/snapshot or JetKVM v2 HTTP
+        /// /api/screenshot with Bearer token) — never disrupts an active viewer.
+        #[arg(long)]
+        peek: bool,
     },
     /// Record for a duration: .mp4 = video + audio with the apps' recorder;
     /// .mov/.mkv likewise through ffmpeg directly; .wav = audio only. Needs ffmpeg.
@@ -178,6 +183,32 @@ enum Cmd {
     /// List JetKVMs on this computer's networks (about a second): their
     /// addresses, models and whether they're set up.
     Jetkvms,
+    /// Connect to a PiKVM directly (no capture server) and report streamer,
+    /// HID and decoded H.264 video stats; optionally send USB keyboard/mouse
+    /// input. Credentials from PIKVM_USER (default admin) and PIKVM_PASSWORD.
+    Pikvm {
+        /// The PiKVM's address, e.g. 192.168.1.27 or pikvm.local.
+        address: String,
+        #[arg(long, default_value = "3s")]
+        duration: String,
+        /// Save the last picture as PNG.
+        #[arg(long)]
+        save: Option<PathBuf>,
+        /// Tap this key or combo through the PiKVM's USB keyboard (e.g. F12, ctrl+alt+del).
+        #[arg(long)]
+        key: Option<String>,
+        /// Move the PiKVM's USB mouse by DX,DY (relative counts), e.g. 200,-100.
+        #[arg(long = "move", allow_hyphen_values = true)]
+        move_by: Option<String>,
+        /// Put the PiKVM's absolute pointer at X,Y in per-mille (0-1000).
+        #[arg(long)]
+        pos: Option<String>,
+        /// Then click this button: left, right or middle.
+        #[arg(long)]
+        click: Option<String>,
+    },
+    /// List PiKVMs on this computer's networks (about a second).
+    Pikvms,
     /// List capture server streams found on the network.
     Streams {
         #[arg(long, default_value = "2s")]
@@ -262,7 +293,7 @@ fn warn_old_name() {
 
 fn run(cli: Cli) -> Result<Value, String> {
     let s = settings(cli.global)?;
-    s.apply_jetkvm_password();
+    s.apply_kvm_credentials();
     exec(cli.cmd, &s)
 }
 
@@ -303,6 +334,12 @@ fn exec(cmd: Cmd, s: &Settings) -> Result<Value, String> {
             jetkvm::probe(&address, password.as_deref(), duration(&d)?, save.as_deref(), input)
         }
         Cmd::Jetkvms => Ok(json!({ "jetkvms": kvms_core::discover::find_jetkvms() })),
+        Cmd::Pikvm { address, duration: d, save, key, move_by, pos, click } => {
+            let creds = kvms_pikvm::credentials(&address);
+            let input = jetkvm::Input { key, move_by, pos, click };
+            pikvm::probe(&address, creds.as_ref(), duration(&d)?, save.as_deref(), input)
+        }
+        Cmd::Pikvms => Ok(json!({ "pikvms": kvms_core::discover::find_pikvms() })),
         Cmd::Streams { wait } => {
             let found = kvms_core::discover::find_streams(duration(&wait)?.as_millis() as u32);
             Ok(json!({ "streams": found }))
@@ -320,9 +357,11 @@ fn exec(cmd: Cmd, s: &Settings) -> Result<Value, String> {
             })).collect::<Vec<_>>(),
             "settings": s.file,
         })),
-        Cmd::Screenshot { out, native, full } => {
+        Cmd::Screenshot { out, native, full, peek } => {
             if native {
                 native_screenshot(s, &out)
+            } else if peek {
+                peek_screenshot(s, &out, full)
             } else {
                 let src = Source::open(video_source(s)?)?;
                 let f = src.fresh_frame(Duration::from_secs(5))?;
@@ -337,7 +376,8 @@ fn exec(cmd: Cmd, s: &Settings) -> Result<Value, String> {
             session.wait_connected(Duration::from_secs(15))?;
             let path = session.record(duration(&d)?, &out)?;
             let st = session.core.state();
-            Ok(json!({ "path": path, "video": st.video_stats }))
+            let audio = media::analyze_file_audio(Path::new(&path));
+            Ok(json!({ "path": path, "video": st.video_stats, "audio": audio }))
         }
         Cmd::Record { duration: d, out, full } => {
             let src = Source::open(video_source(s)?)?;
@@ -345,16 +385,23 @@ fn exec(cmd: Cmd, s: &Settings) -> Result<Value, String> {
             Ok(json!({
                 "path": out, "frames": r.frames, "fps": r.fps,
                 "width": r.size.0, "height": r.size.1, "audio_seconds": r.audio_seconds,
+                "audio": r.audio_dsp,
             }))
         }
         Cmd::Frames { duration: d, dir, all, full } => frames(s, duration(&d)?, &dir, all, full),
         Cmd::Type { text: t, delay, hold } => {
             let delay = Duration::from_millis(delay.or(s.type_delay_ms).unwrap_or(50));
             let hold = Duration::from_millis(hold.or(s.type_hold_ms).unwrap_or(30));
+            if let Some(http) = jetkvm_http_input(s) {
+                return jetkvm_http_type(&http, &text::unescape(&t), delay, hold);
+            }
             with_input(s, |session| type_text(session, &text::unescape(&t), delay, hold))
         }
         Cmd::Key { combo, hold } => {
             let keys = text::parse_combo(&combo)?;
+            if let Some(http) = jetkvm_http_input(s) {
+                return jetkvm_http_key(&http, &combo, &keys, Duration::from_millis(hold));
+            }
             with_input(s, |session| {
                 for &k in &keys {
                     session.key_event(k, true);
@@ -366,7 +413,14 @@ fn exec(cmd: Cmd, s: &Settings) -> Result<Value, String> {
                 Ok(json!({ "pressed": combo }))
             })
         }
-        Cmd::Mouse { action } => with_input(s, |session| mouse(session, action)),
+        Cmd::Mouse { action } => {
+            if let Some(http) = jetkvm_http_input(s) {
+                if !matches!(action, MouseCmd::Pos { .. }) {
+                    return jetkvm_http_mouse(&http, action);
+                }
+            }
+            with_input(s, |session| mouse(session, action))
+        }
         Cmd::WaitForChange { timeout, until_still, min_pixels, full } => {
             wait_for_change(s, duration(&timeout)?, until_still.as_deref().map(duration).transpose()?, min_pixels, full)
         }
@@ -412,25 +466,138 @@ impl SessionObserver for Observer {
 fn connect(s: &Settings) -> Result<(Arc<MisterSession>, Arc<Mutex<Status>>), String> {
     let status = Arc::new(Mutex::new(Status::default()));
     let observer = Arc::new(Observer(status.clone()));
-    // A JetKVM as the video: keyboard and mouse through its USB (mrext, if
-    // set, still gives the status), unless `input` says mrext.
     let jetkvm = s.jetkvm_input();
-    let session = match &jetkvm {
-        Some(address) => MisterSession::with_jetkvm(address.clone(), s.mister_host.clone(), s.port(), observer),
-        None => MisterSession::new(s.mister()?, s.port(), observer),
+    let pikvm = s.pikvm_input();
+    let session = if let Some(address) = &jetkvm {
+        MisterSession::with_jetkvm(address.clone(), s.mister_host.clone(), s.port(), observer)
+    } else if let Some(address) = &pikvm {
+        MisterSession::with_pikvm(address.clone(), s.mister_host.clone(), s.port(), observer)
+    } else {
+        MisterSession::new(s.mister()?, s.port(), observer)
     };
-    let until = Instant::now() + Duration::from_secs(if jetkvm.is_some() { 15 } else { 5 });
+    let is_kvm = jetkvm.is_some() || pikvm.is_some();
+    let until = Instant::now() + Duration::from_secs(if is_kvm { 15 } else { 5 });
     while !status.lock().unwrap().connected {
         if Instant::now() > until {
             session.disconnect();
-            return Err(match jetkvm {
-                Some(a) => format!("could not reach the JetKVM at {a} for keyboard and mouse"),
-                None => format!("could not reach mrext Remote at {}:{}", s.mister_host, s.port()),
+            return Err(if let Some(a) = jetkvm {
+                format!("could not reach the JetKVM at {a} for keyboard and mouse")
+            } else if let Some(a) = pikvm {
+                format!("could not reach the PiKVM at {a} for keyboard and mouse")
+            } else {
+                format!("could not reach mrext Remote at {}:{}", s.mister_host, s.port())
             });
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok((session, status))
+}
+
+/// Non-disruptive JetKVM v2 HTTP API client when input targets a JetKVM with a Bearer token.
+fn jetkvm_http_input(s: &Settings) -> Option<kvms_jetkvm::HttpClient> {
+    let addr = s.jetkvm_input()?;
+    kvms_jetkvm::HttpClient::for_address(&addr)
+}
+
+fn jetkvm_http_key(http: &kvms_jetkvm::HttpClient, combo: &str, keys: &[u16], hold: Duration) -> Result<Value, String> {
+    let mut mods = 0u8;
+    let mut usages = Vec::new();
+    for &k in keys {
+        let Ok(u) = u8::try_from(k) else { continue };
+        if (0xE0..=0xE7).contains(&u) {
+            mods |= 1u8 << (u - 0xE0);
+        } else {
+            usages.push(u);
+        }
+    }
+    http.keyboard_report(mods, &usages)?;
+    std::thread::sleep(hold);
+    http.keyboard_report(0, &[])?;
+    Ok(json!({ "pressed": combo, "transport": "jetkvm-http" }))
+}
+
+fn jetkvm_http_type(http: &kvms_jetkvm::HttpClient, t: &str, delay: Duration, hold: Duration) -> Result<Value, String> {
+    let mut typed = 0usize;
+    let mut skipped = String::new();
+    for c in t.chars() {
+        let Some((key, shift)) = text::key_for_char(c) else {
+            skipped.push(c);
+            continue;
+        };
+        let Ok(u) = u8::try_from(key) else {
+            skipped.push(c);
+            continue;
+        };
+        let mods = if shift { 0x02 } else { 0x00 };
+        http.keyboard_report(mods, &[u])?;
+        std::thread::sleep(hold);
+        http.keyboard_report(0, &[])?;
+        typed += 1;
+        std::thread::sleep(delay);
+    }
+    Ok(json!({ "typed": typed, "skipped": skipped, "transport": "jetkvm-http" }))
+}
+
+fn jetkvm_http_mouse(http: &kvms_jetkvm::HttpClient, action: MouseCmd) -> Result<Value, String> {
+    let bit = |name: &str| -> Result<u8, String> {
+        match name.to_ascii_lowercase().as_str() {
+            "left" | "l" => Ok(1),
+            "right" | "r" => Ok(2),
+            "middle" | "m" => Ok(4),
+            other => Err(format!("unknown mouse button '{other}' (left, right, middle)")),
+        }
+    };
+    match action {
+        MouseCmd::Move { dx, dy } => http.rel_mouse_report(dx.round() as i32, dy.round() as i32, 0)?,
+        MouseCmd::Click { button: b } => {
+            let b = bit(&b)?;
+            http.rel_mouse_report(0, 0, b)?;
+            std::thread::sleep(Duration::from_millis(60));
+            http.rel_mouse_report(0, 0, 0)?;
+        }
+        MouseCmd::Down { button: b } => http.rel_mouse_report(0, 0, bit(&b)?)?,
+        MouseCmd::Up { button: _ } => http.rel_mouse_report(0, 0, 0)?,
+        MouseCmd::Pos { .. } => unreachable!(),
+    }
+    Ok(json!({ "ok": true, "transport": "jetkvm-http" }))
+}
+
+/// Passive screenshot (`--peek`): uses PiKVM `/api/streamer/snapshot` or JetKVM v2
+/// HTTP `/api/screenshot` (with Bearer token) without disrupting any active viewer.
+fn peek_screenshot(s: &Settings, out: &Path, full: bool) -> Result<Value, String> {
+    let (jpeg, source) = if let Some(addr) = s.pikvm() {
+        let creds = kvms_pikvm::credentials(&addr);
+        (kvms_pikvm::snapshot(&addr, creds.as_ref())?, "pikvm-peek")
+    } else if let Some(addr) = s.jetkvm() {
+        if let Some(http) = kvms_jetkvm::HttpClient::for_address(&addr) {
+            (http.screenshot(None)?, "jetkvm-peek")
+        } else {
+            let src = Source::open(video_source(s)?)?;
+            let f = src.fresh_frame(Duration::from_secs(5))?;
+            let area = f.area(full);
+            f.save_png(out, area)?;
+            return Ok(json!({ "path": out, "source": "capture", "width": area.w, "height": area.h }));
+        }
+    } else {
+        let src = Source::open(video_source(s)?)?;
+        let f = src.fresh_frame(Duration::from_secs(5))?;
+        let area = f.area(full);
+        f.save_png(out, area)?;
+        return Ok(json!({ "path": out, "source": "capture", "width": area.w, "height": area.h }));
+    };
+
+    let mut bgra = kvms_codec::Bgra::default();
+    kvms_codec::jpeg::decode(&jpeg, &mut bgra).map_err(|e| format!("decode snapshot jpeg: {e}"))?;
+    let f = media::Frame {
+        data: bgra.data,
+        stride: bgra.stride as usize,
+        width: bgra.width,
+        height: bgra.height,
+        timestamp: 0,
+    };
+    let area = f.area(full);
+    f.save_png(out, area)?;
+    Ok(json!({ "path": out, "source": source, "width": area.w, "height": area.h }))
 }
 
 /// Connect, run `f`, then wait for everything to be sent before closing.
@@ -517,20 +684,53 @@ fn video_source(s: &Settings) -> Result<session::SessionSource, String> {
 }
 
 fn status(s: &Settings) -> Result<Value, String> {
-    let mister = match connect(s) {
-        Ok((session, status)) => {
-            std::thread::sleep(Duration::from_millis(300)); // initial status messages
-            let st = status.lock().unwrap();
-            let v = json!({
-                "host": s.mister_host, "connected": true,
-                "core": st.values.get("coreRunning").cloned().unwrap_or_default(),
-                "game": st.values.get("gameRunning").cloned().unwrap_or_default(),
-            });
-            drop(st);
-            session.disconnect();
-            v
+    let mister = if s.jetkvm_input().is_some() && jetkvm_http_input(s).is_some() && s.mister_host.is_empty() {
+        json!({ "host": "", "connected": true, "transport": "jetkvm-http" })
+    } else if s.pikvm_input().is_some() && s.mister_host.is_empty() {
+        let addr = s.pikvm_input().unwrap();
+        let creds = kvms_pikvm::credentials(&addr);
+        match kvms_pikvm::hid_status(&addr, creds.as_ref()) {
+            Ok(hid) => json!({ "host": "", "connected": hid.online, "transport": "pikvm", "hid": hid }),
+            Err(e) => json!({ "host": "", "connected": false, "error": e }),
         }
-        Err(e) => json!({ "host": s.mister_host, "connected": false, "error": e }),
+    } else if s.jetkvm_input().is_some() && jetkvm_http_input(s).is_some() {
+        // Non-disruptive: query mrext directly instead of opening a JetKVM WebRTC session.
+        let st = Arc::new(Mutex::new(Status::default()));
+        let obs = Arc::new(Observer(st.clone()));
+        let session = MisterSession::new(s.mister_host.clone(), s.port(), obs);
+        let until = Instant::now() + Duration::from_secs(5);
+        while !st.lock().unwrap().connected && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let v = if st.lock().unwrap().connected {
+            std::thread::sleep(Duration::from_millis(300));
+            let g = st.lock().unwrap();
+            json!({
+                "host": s.mister_host, "connected": true, "transport": "jetkvm-http+mrext",
+                "core": g.values.get("coreRunning").cloned().unwrap_or_default(),
+                "game": g.values.get("gameRunning").cloned().unwrap_or_default(),
+            })
+        } else {
+            json!({ "host": s.mister_host, "connected": false, "error": format!("could not reach mrext Remote at {}:{}", s.mister_host, s.port()) })
+        };
+        session.disconnect();
+        v
+    } else {
+        match connect(s) {
+            Ok((session, status)) => {
+                std::thread::sleep(Duration::from_millis(300)); // initial status messages
+                let st = status.lock().unwrap();
+                let v = json!({
+                    "host": s.mister_host, "connected": true,
+                    "core": st.values.get("coreRunning").cloned().unwrap_or_default(),
+                    "game": st.values.get("gameRunning").cloned().unwrap_or_default(),
+                });
+                drop(st);
+                session.disconnect();
+                v
+            }
+            Err(e) => json!({ "host": s.mister_host, "connected": false, "error": e }),
+        }
     };
     let video = match video_source(s) {
         Ok(session::SessionSource { stream: Some(stream), .. }) => {
@@ -542,14 +742,33 @@ fn status(s: &Settings) -> Result<Value, String> {
         }
         Ok(session::SessionSource { local: Some(card), local_audio, .. }) => {
             if let Some(address) = card.strip_prefix("jetkvm://") {
-                // A JetKVM: is it there and set up (its public status page)?
+                // A JetKVM: public status + optional passive HTTP Bearer-token diagnostics.
                 let jetkvm = kvms_jetkvm::status(address);
                 let found = jetkvm.as_ref().is_ok_and(|st| st.is_setup);
+                let http_diag = kvms_jetkvm::HttpClient::for_address(address).map(|http| {
+                    json!({
+                        "video_state": http.video_state().ok(),
+                        "usb_devices": http.usb_devices().ok(),
+                        "stream_quality_factor": http.stream_quality_factor().ok(),
+                        "video_sleep_mode": http.video_sleep_mode().ok(),
+                    })
+                });
                 let detail = match jetkvm {
-                    Ok(st) => json!({ "sku": st.sku, "setUp": st.is_setup }),
+                    Ok(st) => json!({ "sku": st.sku, "is_v2": kvms_jetkvm::is_v2_sku(&st.sku), "setUp": st.is_setup, "http_api": http_diag }),
                     Err(e) => json!({ "error": e }),
                 };
                 json!({ "local": card, "audio": local_audio, "found": found, "jetkvm": detail })
+            } else if kvms_capture::pikvm::is_pikvm_id(&card) {
+                let address = kvms_pikvm::address_key(&card);
+                let creds = kvms_pikvm::credentials(&address);
+                let st = kvms_pikvm::streamer_status(&address, creds.as_ref());
+                let hid = kvms_pikvm::hid_status(&address, creds.as_ref()).ok();
+                let found = st.is_ok();
+                let detail = match st {
+                    Ok(streamer) => json!({ "streamer": streamer, "hid": hid }),
+                    Err(e) => json!({ "error": e }),
+                };
+                json!({ "local": card, "audio": local_audio, "found": found, "pikvm": detail })
             } else {
                 let cards = kvms_capture::devices().unwrap_or_default();
                 let found = cards.iter().any(|d| d.id == card || d.name.eq_ignore_ascii_case(&card));

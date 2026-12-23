@@ -86,11 +86,28 @@
         <div id="jetkvmFields" class="fields" hidden>
           <label>JetKVM password <input id="fJetPw" type="password" autocomplete="new-password" placeholder="none"></label>
           <label class="check" id="fJetClearRow" hidden><input type="checkbox" id="fJetClear"> Remove the saved password</label>
+          <label>JetKVM v2 API token (optional) <input id="fJetToken" type="password" autocomplete="new-password" placeholder="none"></label>
+          <label class="check" id="fJetTokenClearRow" hidden><input type="checkbox" id="fJetTokenClear"> Remove the saved API token</label>
           <label>Keyboard and mouse <select id="fInput">
             <option value="auto">Through the JetKVM's USB (a real USB keyboard and mouse)</option>
             <option value="mrext">Through mrext Remote</option>
           </select></label>
-          <span class="hint">A JetKVM Mini only takes 1080p at 30 Hz: set the MiSTer's video_mode in MiSTer.ini (see docs/JETKVM.md). The Mini has no HDMI sound: pick the audio input the MiSTer's sound goes to.</span>
+          <label class="check"><input type="checkbox" id="fJetSshAudio"> Capture HDMI audio over SSH ALSA (JetKVM v2 Developer Mode)</label>
+          <span class="hint">JetKVM v2 supports 1080p60 (video_mode=8, vsync_adjust=0). JetKVM Mini accepts 1080p30 only (see docs/JETKVM.md).</span>
+        </div>
+        <div id="pikvmFields" class="fields" hidden>
+          <label>PiKVM username <input id="fPikvmUser" placeholder="admin"></label>
+          <label>PiKVM password <input id="fPikvmPw" type="password" autocomplete="new-password" placeholder="none"></label>
+          <label class="check" id="fPikvmClearRow" hidden><input type="checkbox" id="fPikvmClear"> Remove the saved password</label>
+          <label>Keyboard and mouse <select id="fPikvmInput">
+            <option value="auto">Through the PiKVM's USB (a real USB keyboard and mouse)</option>
+            <option value="mrext">Through mrext Remote</option>
+          </select></label>
+          <label>HDMI audio transport <select id="fPikvmAudioMode">
+            <option value="janus">Janus WebRTC Opus (zero-SSH, default)</option>
+            <option value="ssh">SSH ALSA LPCM (bit-exact 48 kHz, requires SSH key)</option>
+          </select></label>
+          <span class="hint">PiKVM streams 1080p60 H.264 over HTTPS/WSS with USB HID and HDMI audio (see docs/PIKVM.md).</span>
         </div>
         <div class="inline" id="formatRow">
           <label>Resolution <select id="fRes"></select></label>
@@ -123,6 +140,10 @@
     <form class="inline" id="jetkvmAdd">
       <label>JetKVM not found? Its address <input id="jetkvmAddress" placeholder="192.168.1.60"></label>
       <button type="submit">Add JetKVM</button>
+    </form>
+    <form class="inline" id="pikvmAdd">
+      <label>PiKVM not found? Its address <input id="pikvmAddress" placeholder="192.168.1.27"></label>
+      <button type="submit">Add PiKVM</button>
     </form>
   </section>
 
@@ -324,7 +345,7 @@ function startPreview(img) {
 
 function renderDevices() {
   const box = $("devices");
-  if (!devices.video.length) { box.innerHTML = `<p class="note">No capture cards or JetKVMs found. Plug a card in and press “Look for cards again”, or add a JetKVM by its address.</p>`; return; }
+  if (!devices.video.length) { box.innerHTML = `<p class="note">No capture cards, JetKVMs, or PiKVMs found. Plug a card in and press “Look for cards again”, or add a JetKVM or PiKVM by its address.</p>`; return; }
   box.innerHTML = devices.video.map(d => {
     // A stream that's off doesn't hold its card: it can be shown here.
     const stream = (state?.streams || []).find(s => s.config.video === d.id);
@@ -335,7 +356,7 @@ function renderDevices() {
       <div class="shot" id="dev-${btoa(unescape(encodeURIComponent(d.id))).replace(/[^a-z0-9]/gi, "")}"><div class="msg">${msg}</div></div>
       <div class="body">
         <div class="title">${esc(d.name)}${stream ? "" : `<button class="primary" data-use="${esc(d.id)}">Add as stream</button>`}</div>
-        <div class="row"><span>${isJetkvm(d.id) ? `JetKVM on the network: 1080p30 over WebRTC, keyboard and mouse through its USB` : d.formats.length ? `best: ${fmt(d.best)}` : `<span class="warn">no formats: in use by another app${service && service.platform === "linux" ? ", or no permission (the video group)" : service && service.platform === "macos" ? ", or no Camera permission (System Settings &gt; Privacy &amp; Security &gt; Camera)" : ", or a card Windows Media Foundation can't open (some AVerMedia cards)"}</span>`}</span></div>
+        <div class="row"><span>${isPikvm(d.id) ? `PiKVM on the network: 1080p60 H.264 over HTTPS/WSS, USB HID, HDMI audio` : isJetkvm(d.id) ? `JetKVM on the network: H.264 over WebRTC (1080p60 v2 / 1080p30 Mini), USB HID` : d.formats.length ? `best: ${fmt(d.best)}` : `<span class="warn">no formats: in use by another app${service && service.platform === "linux" ? ", or no permission (the video group)" : service && service.platform === "macos" ? ", or no Camera permission (System Settings &gt; Privacy &amp; Security &gt; Camera)" : ", or a card Windows Media Foundation can't open (some AVerMedia cards)"}</span>`}</span></div>
         <div class="row"><span>audio: ${esc(d.audio || "none found")}</span></div>
       </div></div>`;
   }).join("");
@@ -361,19 +382,49 @@ const PIXEL_ORDER = ["mjpeg", "nv12", "yuy2", "bgra"];
 const PIXEL_NAMES = { mjpeg: "MJPEG (compressed by the card)", nv12: "NV12 (raw)", yuy2: "YUY2 (raw)", bgra: "RGB (raw)" };
 const device = id => devices.video.find(d => d.id === id);
 const isJetkvm = id => (id || "").startsWith("jetkvm://");
+const isPikvm = id => (id || "").startsWith("pikvm://") || (id || "").startsWith("pikvm-ssh://");
+const isNetworkKvm = id => isJetkvm(id) || isPikvm(id);
 
-// A JetKVM: no formats to choose, but a password and where input goes.
-function jetkvmFields(s) {
-  const jet = isJetkvm($("fVideo").value);
+function fillAudioForVideo(id, selected) {
+  const opts = [["", "None"]];
+  if (isPikvm(id)) opts.push([`card:${id}`, "PiKVM HDMI audio"]);
+  if (isJetkvm(id)) opts.push([`card:${id}`, "JetKVM v2 HDMI audio (SSH ALSA)"]);
+  for (const a of devices.audio) opts.push([a.name, a.name]);
+  fillSelect($("fAudio"), opts, selected || "");
+}
+
+// Network KVMs (JetKVM / PiKVM): no card formats to pick, device-specific credentials & input.
+function kvmFields(s) {
+  const id = $("fVideo").value;
+  const jet = isJetkvm(id);
+  const pi = isPikvm(id);
   $("jetkvmFields").hidden = !jet;
-  $("formatRow").hidden = jet;
-  if (!jet) return;
-  $("fJetPw").value = "";
-  const saved = !!(s && s.jetkvmPasswordSet);
-  $("fJetPw").placeholder = saved ? "saved (type to change)" : "none";
-  $("fJetClearRow").hidden = !saved;
-  $("fJetClear").checked = false;
-  $("fInput").value = s && s.config.input === "mrext" ? "mrext" : "auto";
+  $("pikvmFields").hidden = !pi;
+  $("formatRow").hidden = jet || pi;
+  if (jet) {
+    $("fJetPw").value = "";
+    const saved = !!(s && s.jetkvmPasswordSet);
+    $("fJetPw").placeholder = saved ? "saved (type to change)" : "none";
+    $("fJetClearRow").hidden = !saved;
+    $("fJetClear").checked = false;
+    $("fJetToken").value = "";
+    const tokSaved = !!(s && s.jetkvmTokenSet);
+    $("fJetToken").placeholder = tokSaved ? "saved (type to change)" : "none";
+    $("fJetTokenClearRow").hidden = !tokSaved;
+    $("fJetTokenClear").checked = false;
+    $("fJetSshAudio").checked = !!(s && s.config.jetkvmSshAudio);
+    $("fInput").value = s && s.config.input === "mrext" ? "mrext" : "auto";
+  }
+  if (pi) {
+    $("fPikvmUser").value = (s && s.config.pikvmUser) || "admin";
+    $("fPikvmPw").value = "";
+    const saved = !!(s && s.pikvmPasswordSet);
+    $("fPikvmPw").placeholder = saved ? "saved (type to change)" : "none";
+    $("fPikvmClearRow").hidden = !saved;
+    $("fPikvmClear").checked = false;
+    $("fPikvmInput").value = s && s.config.input === "mrext" ? "mrext" : "auto";
+    $("fPikvmAudioMode").value = (s && s.config.pikvmAudioMode === "ssh") ? "ssh" : "janus";
+  }
 }
 const sameRate = (a, b) => Math.abs(a - b) < 0.05;
 
@@ -431,7 +482,7 @@ function chosenFormat() {
 }
 
 function formatNote() {
-  if (isJetkvm($("fVideo").value)) { $("fFormatNote").textContent = ""; return; }
+  if (isNetworkKvm($("fVideo").value)) { $("fFormatNote").textContent = ""; return; }
   const f = chosenFormat();
   $("fFormatNote").textContent = f ? `The card sends ${PIXEL_NAMES[f.pixel] || f.pixel}.` : "No formats: the card may be in use by another app.";
 }
@@ -445,9 +496,9 @@ function edit(name, deviceId) {
   $("fName").value = s ? s.name : `MiSTer-${(state.streams.length + 1)}`;
   fillSelect($("fVideo"), devices.video.map(d => [d.id, d.name]), id);
   fillFormat(id, s && s.format);
-  fillSelect($("fAudio"), [["", "None"], ...devices.audio.map(a => [a.name, a.name])], s ? s.audio : (d && d.audio) || "");
+  fillAudioForVideo(id, s ? s.audio : (d && d.audio) || (isPikvm(id) ? `card:${id}` : ""));
   $("fMister").value = s ? s.mister : "";
-  jetkvmFields(name ? state.streams.find(s => s.config.name === name) : null);
+  kvmFields(name ? state.streams.find(s => s.config.name === name) : null);
   $("testResult").textContent = "";
   $("remove").hidden = !name;
   $("editorSection").hidden = false;
@@ -495,8 +546,8 @@ async function saveStreams(list) {
 $("fVideo").onchange = () => {
   const id = $("fVideo").value, d = devices.video.find(d => d.id === id);
   fillFormat(id, null);
-  if (d && d.audio) $("fAudio").value = d.audio;
-  jetkvmFields(editing ? state.streams.find(s => s.config.name === editing && s.config.video === id) : null);
+  fillAudioForVideo(id, (d && d.audio) || (isPikvm(id) ? `card:${id}` : ""));
+  kvmFields(editing ? state.streams.find(s => s.config.name === editing && s.config.video === id) : null);
   editorPreview();
 };
 $("jetkvmAdd").onsubmit = ev => {
@@ -505,6 +556,15 @@ $("jetkvmAdd").onsubmit = ev => {
   if (!address) return;
   const id = `jetkvm://${address}`;
   if (!device(id)) devices.video.push({ id, name: `JetKVM (${address})`, formats: [], best: null, audio: null });
+  renderDevices();
+  edit(null, id);
+};
+$("pikvmAdd").onsubmit = ev => {
+  ev.preventDefault();
+  const address = $("pikvmAddress").value.trim().replace(/^(pikvm(-ssh)?|https?):\/\//, "").replace(/\/+$/, "");
+  if (!address) return;
+  const id = `pikvm://${address}`;
+  if (!device(id)) devices.video.push({ id, name: `PiKVM (${address})`, formats: [], best: null, audio: `card:${id}` });
   renderDevices();
   edit(null, id);
 };
@@ -544,9 +604,20 @@ $("editor").onsubmit = async ev => {
   if (isJetkvm(id)) {
     config.format = null;
     config.input = $("fInput").value;
-    // Blank: keep the saved password (the page never gets it back).
+    // Blank: keep the saved password/token (the page never gets them back).
     config.jetkvmPassword = $("fJetPw").value;
     config.clearJetkvmPassword = $("fJetClear").checked;
+    config.jetkvmToken = $("fJetToken").value;
+    config.clearJetkvmToken = $("fJetTokenClear").checked;
+    config.jetkvmSshAudio = $("fJetSshAudio").checked;
+    if (config.jetkvmSshAudio && !config.audio) config.audio = `card:${id}`;
+  } else if (isPikvm(id)) {
+    config.format = null;
+    config.input = $("fPikvmInput").value;
+    config.pikvmUser = $("fPikvmUser").value.trim() || "admin";
+    config.pikvmPassword = $("fPikvmPw").value;
+    config.clearPikvmPassword = $("fPikvmClear").checked;
+    config.pikvmAudioMode = $("fPikvmAudioMode").value;
   }
   const list = state.streams.map(s => s.config).filter(c => c.name !== editing);
   list.push(config);

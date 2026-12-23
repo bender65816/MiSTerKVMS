@@ -296,24 +296,40 @@ fn devices() -> Result<(), String> {
     Ok(())
 }
 
-/// A JetKVM's password, if it has one, comes from `JETKVM_PASSWORD` (not
-/// a command-line argument, which would end up in the shell's history).
+/// Credentials come from env vars (`JETKVM_PASSWORD`, `JETKVM_TOKEN`,
+/// `JETKVM_SSH_AUDIO`, `PIKVM_USER`, `PIKVM_PASSWORD`, `PIKVM_AUDIO`), not
+/// command-line arguments (which would end up in shell history).
 fn add(dir: &std::path::Path, name: String, video: String, audio: String, mister: Option<String>, input: String) -> Result<(), String> {
     let devices = kvms_capture::devices().map_err(|e| e.to_string())?;
-    // A JetKVM isn't listed (it's on the network, not plugged in): its id
-    // is its address, `jetkvm://<address>`.
     let jetkvm = video.starts_with(kvms_capture::jetkvm::PREFIX).then(|| kvms_capture::VideoDevice {
         id: video.clone(),
         name: format!("JetKVM {}", &video[kvms_capture::jetkvm::PREFIX.len()..]),
         formats: Vec::new(),
     });
+    let pikvm = kvms_capture::pikvm::is_pikvm_id(&video).then(|| kvms_capture::VideoDevice {
+        id: video.clone(),
+        name: format!("PiKVM {}", kvms_capture::pikvm::address_key(&video)),
+        formats: Vec::new(),
+    });
     let device = jetkvm
         .as_ref()
+        .or(pikvm.as_ref())
         .or_else(|| devices.iter().find(|d| d.id == video))
         .or_else(|| devices.iter().find(|d| d.name.eq_ignore_ascii_case(&video)))
-        .ok_or_else(|| format!("no capture card '{video}' (see `misterkvms-capture devices`; a JetKVM is jetkvm://<address>)"))?;
+        .ok_or_else(|| {
+            format!(
+                "no capture card '{video}' (see `misterkvms-capture devices`; \
+                 a JetKVM is jetkvm://<address>, a PiKVM is pikvm://<address>)"
+            )
+        })?;
     let audio_names: Vec<String> = kvms_capture::audio_devices().into_iter().map(|a| a.name).collect();
+    let jetkvm_ssh_audio = jetkvm.is_some()
+        && std::env::var("JETKVM_SSH_AUDIO")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
     let audio = match audio.as_str() {
+        "auto" if pikvm.is_some() => format!("card:{}", device.id),
+        "auto" if jetkvm_ssh_audio => format!("card:{}", device.id),
         "auto" => kvms_capture::matching_audio(&device.name, &audio_names).unwrap_or_default(),
         "none" => String::new(),
         other => other.to_string(),
@@ -328,6 +344,11 @@ fn add(dir: &std::path::Path, name: String, video: String, audio: String, mister
         mister: mister.unwrap_or_default(),
         input,
         jetkvm_password: if jetkvm.is_some() { std::env::var("JETKVM_PASSWORD").unwrap_or_default() } else { String::new() },
+        jetkvm_token: if jetkvm.is_some() { std::env::var("JETKVM_TOKEN").unwrap_or_default() } else { String::new() },
+        jetkvm_ssh_audio,
+        pikvm_user: if pikvm.is_some() { std::env::var("PIKVM_USER").unwrap_or_else(|_| "admin".into()) } else { String::new() },
+        pikvm_password: if pikvm.is_some() { std::env::var("PIKVM_PASSWORD").unwrap_or_default() } else { String::new() },
+        pikvm_audio_mode: if pikvm.is_some() { std::env::var("PIKVM_AUDIO").unwrap_or_else(|_| "janus".into()) } else { String::new() },
         ..Default::default()
     });
     config::save_streams(dir, &streams).map_err(|e| e.to_string())?;

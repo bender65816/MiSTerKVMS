@@ -61,6 +61,19 @@ pub fn probe(address: &str, password: Option<&str>, duration: Duration, save: Op
     };
     let click = input.click.as_deref().map(button_bit).transpose()?;
     let status = kvms_jetkvm::status(address)?;
+
+    // If an HTTP API Bearer token is configured, query rich JetKVM v2 device
+    // diagnostics passively before (or alongside) connecting WebRTC.
+    let v2_diag = kvms_jetkvm::HttpClient::for_address(address).map(|http| {
+        json!({
+            "video_state": http.video_state().ok(),
+            "usb_devices": http.usb_devices().ok(),
+            "stream_quality_factor": http.stream_quality_factor().ok(),
+            "video_sleep_mode": http.video_sleep_mode().ok(),
+            "video_codec_preference": http.video_codec_preference().ok(),
+        })
+    });
+
     let started = Instant::now();
     let conn = Connection::connect(address, password)?;
 
@@ -124,12 +137,16 @@ pub fn probe(address: &str, password: Option<&str>, duration: Duration, save: Op
         let pic = Bgra { width: last.width, height: last.height, stride: last.width * 4, data: last.bgra.clone() };
         crate::stream::save_png(path, &pic)?;
     }
+    let video_state = conn.video_state();
     let state = conn.state();
     conn.close();
 
     Ok(json!({
         "address": address,
         "sku": status.sku,
+        "is_v2": kvms_jetkvm::is_v2_sku(&status.sku),
+        "video_state": video_state,
+        "http_api": v2_diag,
         "state": format!("{state:?}"),
         "codec": stats.codec,
         "width": last.width,

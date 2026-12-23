@@ -12,8 +12,9 @@ name = "kvms_capture"
 cpal = "0.18"
 serde = { version = "1", features = ["derive"] }
 png = "0.18"
-# JetKVM as a device (jetkvm://), on every platform.
+# JetKVM and PiKVM as capture devices (jetkvm://, pikvm://), on every platform.
 kvms-jetkvm = { path = "../jetkvm" }
+kvms-pikvm = { path = "../pikvm" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

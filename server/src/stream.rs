@@ -158,8 +158,16 @@ impl Stream {
         });
         log(&format!("stream '{}': start (video '{}', audio '{}', MiSTer '{}')", stream.config.name, stream.config.video_name, stream.config.audio, stream.config.mister));
         if let Some(address) = stream.config.jetkvm() {
-            // Before anything opens it (empty: no password).
+            // Before anything opens it (empty: no password/token).
             kvms_capture::jetkvm::set_password(&address, &stream.config.jetkvm_password);
+            kvms_capture::jetkvm::set_token(&address, &stream.config.jetkvm_token);
+            kvms_capture::jetkvm::set_ssh_audio(&address, stream.config.jetkvm_ssh_audio);
+        }
+        if let Some(address) = stream.config.pikvm() {
+            let user = if stream.config.pikvm_user.trim().is_empty() { "admin" } else { stream.config.pikvm_user.trim() };
+            kvms_capture::pikvm::set_credentials(&address, user, &stream.config.pikvm_password);
+            let mode = kvms_capture::pikvm::AudioMode::parse(&stream.config.pikvm_audio_mode);
+            kvms_capture::pikvm::set_audio_mode(&address, mode);
         }
         let mut threads = Vec::new();
         let s = stream.clone();
@@ -178,6 +186,10 @@ impl Stream {
             // still gives the running core.
             let observer = Arc::new(MisterObserver(Arc::downgrade(&stream)));
             let session = MisterSession::with_jetkvm(address, stream.config.mister.trim().to_string(), stream.config.mister_port, observer);
+            *stream.mister.lock().unwrap() = Some(session);
+        } else if let Some(address) = stream.config.pikvm_input() {
+            let observer = Arc::new(MisterObserver(Arc::downgrade(&stream)));
+            let session = MisterSession::with_pikvm(address, stream.config.mister.trim().to_string(), stream.config.mister_port, observer);
             *stream.mister.lock().unwrap() = Some(session);
         } else if !stream.config.mister.trim().is_empty() {
             let observer = Arc::new(MisterObserver(Arc::downgrade(&stream)));

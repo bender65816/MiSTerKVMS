@@ -13,6 +13,20 @@
       "mister_host": "192.168.1.51",
       "local": "UGREEN 25773",
       "type_delay_ms": 80
+    },
+    "pikvm": {
+      "mister_host": "192.168.1.52",
+      "local": "pikvm://192.168.1.27",
+      "pikvm_user": "admin",
+      "pikvm_password": "change-me",
+      "pikvm_audio": "janus"
+    },
+    "jetkvm-v2": {
+      "mister_host": "192.168.1.53",
+      "local": "jetkvm://192.168.1.60",
+      "jetkvm_password": "change-me",
+      "jetkvm_token": "optional-bearer-token",
+      "jetkvm_ssh_audio": false
     }
   }
 }
